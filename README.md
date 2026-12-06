@@ -7,6 +7,9 @@ Spear invasive lionfish and reef fish, stuff them into your containment tube, ge
 ## The ocean
 A big bounded area with seven zones: Home Reef, Kelp Forest, Coral Garden, The Drop-off, the Shipwreck, Seagrass Meadow and Rocky Pinnacles. Most reef fish live around rocks and hide behind them when you get close.
 
+## Day and night
+Settings → General → Time of day: Day, Sunrise or Night. The dock sky is a real 360° sky photo for each one. At night the dock lanterns glow and the water is dark, so your dive light (X) really matters.
+
 ## Sea life
 You can spear: Lionfish (invasive), Blue Tang, Snapper, Parrotfish, Grouper, Clownfish, Pufferfish, Flounder (lies flat on the sand), Moray Eel (lurks at the base of rocks) and Mandarinfish (Coral Garden only, rare).
 Protected, can't be speared: Seahorses in the Seagrass Meadow.
@@ -29,7 +32,7 @@ Run `node serve.js` and open http://localhost:8080. Without a headset you get th
 ## Controls (VR)
 - Right trigger: hold to pull the pole spear back, let go to shoot / click menus
 - Push a speared fish into the containment tube in your left hand
-- Left menu button (≡) or B (computer: Esc or M): menu, shown on your left hand in VR. In a dive it pauses: resume, settings, view & spear (field of view, height, spear hand, spear length, glove colour), or surface (asks "are you sure?" first). Swimming up to the surface asks too.
+- B or click a thumbstick down (computer: Esc or M): menu, shown on your left hand in VR. Settings has two tabs: General and View & Spear. In a dive it pauses: resume, settings, view & spear (field of view, height, spear hand, spear length, glove colour), or surface (asks "are you sure?" first). Swimming up to the surface asks too.
 - Left-handed mode (View & Spear → Spear hand: Left): the spear goes in your left hand and the tube in your right; all buttons swap with them
 - Left stick: walk / swim
 - Right stick: turn, up / down
@@ -41,4 +44,7 @@ Run `node serve.js` and open http://localhost:8080. Without a headset you get th
 ## Credits
 Arms model: `models/arms_low_poly.fbx` (low poly rigged arms).
 Underwater ambience: `sounds/underwater-ambience.mp3` (freesound_community, "underwater ambience").
+Dock deck wood: `models/dock/` "Stained Pine" texture from Poly Haven (CC0), shrunk to 1024 px.
+Skies: `models/sky/` from the Poly Haven HDRIs "Radkow Lake" (day), "Lakeside Sunrise" and "Lakeside Night" (CC0), shrunk to 2048 px JPEGs and turned so the sun is over the sea.
+Lanterns and Sal's fisherman's hat: `models/dock/lantern.glb`, `models/dock/fishermans_hat.glb` from Poly Haven (CC0), converted and made lighter in Blender.
 Fish models: `models/fish/` from the 3D Fish Pack by polyy.ai (CC0), made lighter for the Quest with `tools/shrink-fish.html`.
