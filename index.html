@@ -135,7 +135,7 @@ renderer.setSize(innerWidth, innerHeight);
 renderer.xr.enabled = true;
 renderer.xr.setReferenceSpaceType('local-floor');
 renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.15; // film-like colour and highlights
-renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFShadowMap; // (soft shadows were too slow on the headset)
 document.body.prepend(renderer.domElement);
 
 // reflections: blurred "environment light" built from a simple sky/water gradient
@@ -166,24 +166,48 @@ camera.position.set(0, 1.6, 0);
 
 const hemi = new THREE.HemisphereLight(0xa8ecff, 0x4a3c28, 1.3); scene.add(hemi);
 const sun = new THREE.DirectionalLight(0xc8f6ff, 1.6); sun.position.set(6, 20, 4); scene.add(sun, sun.target);
-sun.shadow.mapSize.set(2048, 2048); sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.03;
+sun.shadow.mapSize.set(1024, 1024); sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.03;
 Object.assign(sun.shadow.camera, { left: -16, right: 16, top: 20, bottom: -20, near: 5, far: 100 });
 // two worlds: the reef (underwater) and the dock (above water). Only one is visible at a time.
 const reefRoot = new THREE.Group(); scene.add(reefRoot);
+// The reef's rocks, coral, kelp and bits are merged into one mesh per 40 m square of seabed, and only the squares
+// near you are drawn: everything further away is hidden in the fog anyway (keeps the Quest fast in a big world).
+const reefChunks = [];
+function addChunked(geos, mat, cell = 30) {
+  const cells = new Map();
+  for (const g of geos) {
+    if (!g.boundingSphere) g.computeBoundingSphere();
+    const c = g.boundingSphere.center, k = Math.floor(c.x / cell) + ',' + Math.floor(c.z / cell);
+    if (!cells.has(k)) cells.set(k, []); cells.get(k).push(g);
+  }
+  for (const list of cells.values()) { const m = new THREE.Mesh(mergeGeometries(list), mat); m.geometry.computeBoundingSphere(); reefRoot.add(m); reefChunks.push(m); }
+}
+let chunkT = 0;
+function cullChunks(dt) { // a few times a second is plenty
+  if ((chunkT -= dt) > 0) return; chunkT = 0.2;
+  for (const m of reefChunks) { const s = m.geometry.boundingSphere; m.visible = s.center.distanceTo(head) - s.radius < 60; } // (the fog hides everything past ~50 m)
+}
 const dockRoot = new THREE.Group(); scene.add(dockRoot);
 
 const timeU = { value: 0 };
-function addCaustics(mat, sandRipples = false) {
+// tri: optional { map, scale } - a texture wrapped onto shapes without texture coordinates (the rocks), by
+// projecting it from the three sides and blending by which way each spot faces ("triplanar")
+function addCaustics(mat, sandRipples = false, tri = null) {
   mat.onBeforeCompile = sh => {
     const ripple = sandRipples // wavy ridges in the sand made by the current
       ? 'gl_FragColor.rgb *= 0.9 + 0.1 * sin(vWPos.x * 4.5 + sin(vWPos.z * 1.1) * 2.2 + vWPos.z * 1.6);\n' : '';
     sh.uniforms.uTime = timeU;
+    if (tri) { sh.uniforms.triMap = { value: tri.map }; sh.uniforms.triScale = { value: tri.scale }; sh.uniforms.triGain = { value: tri.gain || 1 }; }
     sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vWPos;')
-      .replace('#include <project_vertex>', '#include <project_vertex>\nvWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+      .replace('#include <common>', '#include <common>\nvarying vec3 vWPos; varying vec3 vWNor;')
+      .replace('#include <project_vertex>', '#include <project_vertex>\nvWPos = (modelMatrix * vec4(transformed, 1.0)).xyz; vWNor = normalize(mat3(modelMatrix) * objectNormal);');
+    if (tri) sh.fragmentShader = sh.fragmentShader.replace('#include <map_fragment>', `#include <map_fragment>
+  { vec3 bw = pow(abs(normalize(vWNor)), vec3(4.0)); bw /= (bw.x + bw.y + bw.z);
+    vec3 tx = texture2D(triMap, vWPos.zy * triScale).rgb * bw.x + texture2D(triMap, vWPos.xz * triScale).rgb * bw.y + texture2D(triMap, vWPos.xy * triScale).rgb * bw.z;
+    diffuseColor.rgb *= tx * triGain; }`);
     sh.fragmentShader = sh.fragmentShader
       .replace('#include <common>', `#include <common>
-varying vec3 vWPos; uniform float uTime;
+varying vec3 vWPos; varying vec3 vWNor; uniform float uTime;${tri ? ' uniform sampler2D triMap; uniform float triScale; uniform float triGain;' : ''}
 float caust(vec2 p){ vec2 i=p; float c=1.0; float inten=0.005;
   for(int n=0;n<3;n++){ float t=uTime*0.5*(1.0-(3.5/float(n+1)));
     i=p+vec2(cos(t-i.x)+sin(t+i.y), sin(t-i.y)+cos(t+i.x));
@@ -196,7 +220,7 @@ float caust(vec2 p){ vec2 i=p; float c=1.0; float inten=0.005;
 
 // ================= seabed =================
 // ---- the open ocean: a big bounded area with 5 zones to explore ----
-const WORLD_R = 250; // swimmable radius (m): the zones sit in the middle, open reef and sand all around them
+const WORLD_R = 380; // swimmable radius (m): the zones sit in the middle, open reef and sand all around them
 const ZONES = [
   { name: 'Home Reef',       c: [0, 0],      r: 34 },
   { name: 'Kelp Forest',     c: [95, -70],   r: 34 },
@@ -217,7 +241,7 @@ function floorH(x, z) {
   return h;
 }
 {
-  const g = new THREE.PlaneGeometry(540, 540, 300, 300); g.rotateX(-Math.PI / 2);
+  const g = new THREE.PlaneGeometry(800, 800, 230, 230); g.rotateX(-Math.PI / 2);
   // big colour patches across the seafloor: damp darker sand, a green algae film, pinkish crushed shell
   const p = g.attributes.position, col = new Float32Array(p.count * 3), c = new THREE.Color();
   const damp = new THREE.Color(0.78, 0.76, 0.72), algae = new THREE.Color(0.82, 0.95, 0.78), shell = new THREE.Color(1.04, 0.94, 0.92);
@@ -247,8 +271,15 @@ function floorH(x, z) {
     }
     for (let i = 0; i < 400; i++) { x.fillStyle = `rgba(${40 + rand(0, 40) | 0},${35 + rand(0, 30) | 0},${30 + rand(0, 20) | 0},${rand(0.4, 0.9)})`; x.beginPath(); x.arc(rand(0, w), rand(0, h), rand(0.6, 1.6), 0, 6.28); x.fill(); }
   });
-  sand.wrapS = sand.wrapT = THREE.RepeatWrapping; sand.repeat.set(270, 270); sand.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  sand.wrapS = sand.wrapT = THREE.RepeatWrapping; sand.repeat.set(400, 400); sand.anisotropy = renderer.capabilities.getMaxAnisotropy();
   const mat = new THREE.MeshStandardMaterial({ map: sand, bumpMap: sand, bumpScale: 1.6, vertexColors: true, roughness: 0.95 });
+  // real sea-floor sand photo ("Coast Sand 01", Poly Haven CC0), about 2.5 m per repeat, brightened for clear tropical water;
+  // the drawn sand above stays as a fallback until it has loaded
+  new THREE.TextureLoader().load('models/ground/seabed_sand_color.jpg', t => {
+    t.colorSpace = THREE.SRGBColorSpace; t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(320, 320); t.anisotropy = 4;
+    const h = new THREE.TextureLoader().load('models/ground/seabed_sand_height.jpg'); h.wrapS = h.wrapT = THREE.RepeatWrapping; h.repeat.set(320, 320);
+    mat.map = t; mat.bumpMap = h; mat.bumpScale = 2.5; mat.color.setRGB(1.75, 1.7, 1.6); mat.needsUpdate = true;
+  });
   addCaustics(mat, true);
   reefRoot.add(new THREE.Mesh(g, mat));
 }
@@ -295,8 +326,8 @@ const nooks = [];       // shady gaps under rock overhangs: lionfish live in the
   // branching (staghorn) coral: each branch splits into smaller, thinner branches with pale growing tips
   const branch = (from, dir, len, rad, depth, col) => {
     const to = from.clone().addScaledVector(dir, len), [m, L] = rodMatrix(from, to);
-    coralGeos.push(colored(new THREE.CylinderGeometry(rad * 0.7, rad, L, 6), col, m));
-    if (depth === 0) { coralGeos.push(colored(new THREE.SphereGeometry(rad * 0.85, 6, 4), new THREE.Color(col).offsetHSL(0, -0.1, 0.22), M(to.toArray()))); return; }
+    coralGeos.push(colored(new THREE.CylinderGeometry(rad * 0.7, rad, L, 5, 1, true), col, m)); // open tube: the caps are never seen
+    if (depth === 0) { coralGeos.push(colored(new THREE.IcosahedronGeometry(rad * 0.85, 0), new THREE.Color(col).offsetHSL(0, -0.1, 0.22), M(to.toArray()))); return; }
     const kids = 2 + (Math.random() < 0.5 ? 1 : 0);
     for (let k = 0; k < kids; k++) {
       const d = dir.clone().add(new THREE.Vector3(rand(-0.7, 0.7), rand(0.1, 0.6), rand(-0.7, 0.7))).normalize();
@@ -306,11 +337,26 @@ const nooks = [];       // shady gaps under rock overhangs: lionfish live in the
   const lathe = (pts, sc) => new THREE.LatheGeometry(pts.map(([r, h]) => new THREE.Vector2(r * sc, h * sc)), 14);
   const addCoral = (x, y, z, sc = 1) => {
     const type = Math.random(), col = coralCols[Math.random() * coralCols.length | 0];
-    if (type < 0.3) { // branching staghorn coral
+    if (type < 0.1) { // table coral: a flat plate on a short thick stalk
+      const r = rand(0.35, 0.75) * sc, c = [0x9c7a5a, 0xb88a6a, 0x7f9a7a, 0xc0a080][Math.random() * 4 | 0];
+      const plate = new THREE.CylinderGeometry(r, r * 0.85, 0.05 * sc, 16, 1); const pp = plate.attributes.position;
+      for (let i = 0; i < pp.count; i++) { const px = pp.getX(i), pz = pp.getZ(i); pp.setY(i, pp.getY(i) + 0.04 * Math.sin(px * 7) * Math.cos(pz * 6) * sc); } // wavy rim
+      plate.computeVertexNormals();
+      coralGeos.push(colored(plate, c, M([x, y + 0.28 * sc, z], [rand(-0.1, 0.1), rand(0, 6), rand(-0.1, 0.1)])));
+      coralGeos.push(colored(new THREE.CylinderGeometry(0.05 * sc, 0.09 * sc, 0.3 * sc, 7), c, M([x, y + 0.13 * sc, z])));
+      return;
+    }
+    if (type < 0.2) { // pillar coral: a few fat upright columns
+      const n = 3 + (Math.random() * 4 | 0), c = [0xd8c49a, 0xc9b48a, 0xe0d0a8][Math.random() * 3 | 0];
+      for (let i = 0; i < n; i++) { const h = rand(0.35, 1.0) * sc, r = rand(0.05, 0.09) * sc;
+        coralGeos.push(colored(new THREE.CapsuleGeometry(r, h, 2, 6), c, M([x + rand(-0.25, 0.25) * sc, y + h / 2, z + rand(-0.25, 0.25) * sc], [rand(-0.08, 0.08), 0, rand(-0.08, 0.08)]))); }
+      return;
+    }
+    if (type < 0.42) { // branching staghorn coral
       const n = 2 + (Math.random() * 3 | 0);
       for (let i = 0; i < n; i++) branch(new THREE.Vector3(x + rand(-0.1, 0.1), y, z + rand(-0.1, 0.1)), new THREE.Vector3(rand(-0.4, 0.4), 1, rand(-0.4, 0.4)).normalize(), rand(0.18, 0.3) * sc, 0.035 * sc, 2, col);
-    } else if (type < 0.48) { // brain coral: a dome with winding maze-like grooves
-      const r = rand(0.25, 0.55) * sc, g = new THREE.SphereGeometry(1, 30, 16, 0, Math.PI * 2, 0, Math.PI / 2).toNonIndexed(), p = g.attributes.position;
+    } else if (type < 0.58) { // brain coral: a dome with winding maze-like grooves
+      const r = rand(0.25, 0.55) * sc, g = new THREE.SphereGeometry(1, 22, 10, 0, Math.PI * 2, 0, Math.PI / 2).toNonIndexed(), p = g.attributes.position;
       const baseC = new THREE.Color([0xc9a96e, 0x8fbf6a, 0xd98c5f, 0xb8b06a][Math.random() * 4 | 0]), cols = new Float32Array(p.count * 3), cc = new THREE.Color(), ph = rand(0, 10);
       for (let i = 0; i < p.count; i++) {
         const vx = p.getX(i), vy = p.getY(i), vz = p.getZ(i), lon = Math.atan2(vz, vx), lat = Math.asin(clamp(vy, -1, 1));
@@ -320,13 +366,13 @@ const nooks = [];       // shady gaps under rock overhangs: lionfish live in the
       }
       g.deleteAttribute('uv'); g.setAttribute('color', new THREE.BufferAttribute(cols, 3)); g.computeVertexNormals();
       coralGeos.push(g.applyMatrix4(M([x, y - 0.05, z], [0, rand(0, 6), 0], [r, r, r])));
-    } else if (type < 0.64) { // sea fan: a wavy lattice on a short stem
+    } else if (type < 0.72) { // sea fan: a wavy lattice on a short stem
       const r = rand(0.45, 0.9) * sc, g = new THREE.CircleGeometry(r, 22, 0, Math.PI), p = g.attributes.position;
       for (let i = 0; i < p.count; i++) p.setZ(i, Math.sin(p.getX(i) * 6) * 0.04 * sc);
       g.computeVertexNormals();
       fanGeos.push(tinted(g, [0xb46cff, 0xef476f, 0xff9a3c, 0xffd166][Math.random() * 4 | 0], M([x, y, z], [rand(-0.15, 0.15), rand(0, 6.28), 0])));
       coralGeos.push(colored(new THREE.CylinderGeometry(0.015 * sc, 0.025 * sc, 0.12 * sc, 5), 0x6a4a5a, M([x, y + 0.04 * sc, z])));
-    } else if (type < 0.78) { // barrel sponge: a big vase with a thick lip
+    } else if (type < 0.86) { // barrel sponge: a big vase with a thick lip
       const g = lathe([[0.1, 0], [0.22, 0.08], [0.3, 0.3], [0.31, 0.55], [0.27, 0.62], [0.22, 0.6], [0.2, 0.2]], rand(0.8, 1.4) * sc);
       coralGeos.push(colored(g, [0xb5653a, 0x9a4a30, 0xc07850, 0x8a5a7a][Math.random() * 4 | 0], M([x, y - 0.03, z], [rand(-0.1, 0.1), 0, rand(-0.1, 0.1)])));
     } else { // tube sponges: a cluster of flared tubes
@@ -355,10 +401,26 @@ const nooks = [];       // shady gaps under rock overhangs: lionfish live in the
     const gap = new THREE.Vector3(x, fy + 0.45 * s, z); gap.nook = true; gap.s = s;
     nooks.push(gap); rockTops.push(gap, gap); // lionfish love to hang in the shade under ledges
   };
+  // a coral reef mound: a low, wide rock with coral packed all over its top and around its base
+  const reef = (x, z, r, n) => {
+    if (Math.hypot(x - SPAWN.x, z - SPAWN.z) < r + 4) return;
+    const sy = r * rand(0.28, 0.4), fy = floorH(x, z), cy = fy + sy * 0.25;
+    placeRock(x, z, 0, { sx: r, sy, sz: r * rand(0.8, 1.1), y: cy });
+    for (let i = 0; i < n; i++) {
+      const a = rand(0, 6.28), d = Math.sqrt(Math.random()) * r * 1.15, px = x + Math.cos(a) * d, pz = z + Math.sin(a) * d;
+      const over = d / r, top = over < 1 ? cy + sy * Math.sqrt(1 - over * over) * 0.95 : floorH(px, pz);
+      addCoral(px, top - 0.04, pz, rand(0.7, 1.3));
+    }
+  };
   const [HOME, KELP, GARDEN, DROP, WRECK, MEADOW, PINNACLES] = ZONES;
+  for (let i = 0; i < 6; i++) { const a = rand(0, 6.28), d = rand(9, 30); reef(Math.cos(a) * d, Math.sin(a) * d, rand(2.2, 3.5), 18); }      // Home Reef
+  for (let i = 0; i < 9; i++) { const [x, z] = inZone(GARDEN, 28); reef(x, z, rand(2.5, 4), 20); }                                      // Coral Garden: the big reefs
+  for (let i = 0; i < 4; i++) { const [x, z] = inZone(DROP, 26); if (z < 92) reef(x, z, rand(2, 3), 12); }                               // along the top of the drop-off
+  for (let i = 0; i < 48; i++) { const a = rand(0, 6.28), d = rand(40, WORLD_R - 25); reef(Math.cos(a) * d, Math.sin(a) * d, rand(1.6, 3), 11); } // patch reefs out in the open
+  for (let i = 0; i < 40; i++) { const a = rand(0, 6.28), d = rand(40, WORLD_R - 25); cluster(Math.cos(a) * d, Math.sin(a) * d, 3, 3, 2.5, [0.6, 1.6]); } // rocky outcrops with coral
   for (let i = 0; i < 9; i++) { const a = rand(0, 6.28), d = rand(8, 28); cave(Math.cos(a) * d, Math.sin(a) * d, rand(0.9, 1.3)); }
   for (const [Z, n] of [[GARDEN, 9], [KELP, 5], [PINNACLES, 6], [DROP, 6]]) for (let i = 0; i < n; i++) { const [x, z] = inZone(Z, Z.r * 0.8); cave(x, z, rand(0.9, 1.4)); }
-  for (let i = 0; i < 30; i++) { const a = rand(0, 6.28), d = rand(40, WORLD_R - 20); cave(Math.cos(a) * d, Math.sin(a) * d, rand(0.8, 1.4)); }
+  for (let i = 0; i < 45; i++) { const a = rand(0, 6.28), d = rand(40, WORLD_R - 20); cave(Math.cos(a) * d, Math.sin(a) * d, rand(0.8, 1.4)); }
   // Rocky Pinnacles: tall towers of stacked boulders reaching up toward the surface
   for (let k = 0; k < 9; k++) {
     const [x, z] = inZone(PINNACLES, 24); let y0 = floorH(x, z), s = rand(2.2, 3);
@@ -379,14 +441,14 @@ const nooks = [];       // shady gaps under rock overhangs: lionfish live in the
   for (let i = 0; i < 70; i++) { const a = rand(0, 6.28), d = rand(2, 28), x = Math.cos(a) * d, z = Math.sin(a) * d; if (Math.hypot(x - SPAWN.x, z - SPAWN.z) > 2.5) addCoral(x, floorH(x, z), z, rand(0.7, 1.2)); }
   // Coral Garden: packed with coral
   for (let k = 0; k < 20; k++) { const [x, z] = inZone(GARDEN, 28); cluster(x, z, 3, 8, 2.5); }
-  for (let i = 0; i < 420; i++) { const [x, z] = inZone(GARDEN); addCoral(x, floorH(x, z), z, rand(0.8, 1.6)); }
+  for (let i = 0; i < 260; i++) { const [x, z] = inZone(GARDEN); addCoral(x, floorH(x, z), z, rand(0.8, 1.6)); } // (plus the coral reef mounds)
   // Kelp Forest: a few boulders (the kelp itself is added below)
   for (let i = 0; i < 9; i++) { const [x, z] = inZone(KELP); placeRock(x, z, rand(0.8, 2.2)); }
   // The Drop-off: a wall of big boulders along the edge, scattered rocks below
   for (let x = -46; x <= 46; x += rand(3, 5)) { const z = 94 + rand(-2, 2); const R = placeRock(x, z, rand(2, 3.6)); if (Math.random() < 0.6) addCoral(R.x, R.top - 0.2, R.z, rand(1, 1.6)); }
   for (let i = 0; i < 30; i++) { const [x, z] = inZone(DROP, 30); if (z > 99) cluster(x, z, 2, 2, 2, [1, 2.6]); }
   // between the zones: scattered rocks and coral heads so the open sand isn't empty
-  for (let i = 0; i < 340; i++) { const a = rand(0, 6.28), d = rand(30, WORLD_R - 12), x = Math.cos(a) * d, z = Math.sin(a) * d; if (Math.random() < 0.3) placeRock(x, z, rand(0.5, 1.8)); else addCoral(x, floorH(x, z), z, rand(0.7, 1.3)); }
+  for (let i = 0; i < 520; i++) { const a = rand(0, 6.28), d = rand(30, WORLD_R - 12), x = Math.cos(a) * d, z = Math.sin(a) * d; if (Math.random() < 0.3) placeRock(x, z, rand(0.5, 1.8)); else addCoral(x, floorH(x, z), z, rand(0.7, 1.3)); }
   // Shipwreck: an old sunken boat lying tilted in the sand, covered in growth (lionfish love wrecks)
   {
     const wx = WRECK.c[0], wz = WRECK.c[1], wy = floorH(wx, wz), rot = 0.6, rust = 0xb07a4e, moss = 0x7f9a5a;
@@ -405,16 +467,20 @@ const nooks = [];       // shady gaps under rock overhangs: lionfish live in the
     for (let i = 0; i < 10; i++) { const [x, z] = inZone(WRECK, 14); placeRock(x, z, rand(0.4, 1.2)); }
   }
 
-  const rockMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, envMapIntensity: 0.35, color: 0xb8b4ac }); addCaustics(rockMat);
-  reefRoot.add(new THREE.Mesh(mergeGeometries(rockGeos), rockMat));
+  const rockMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, envMapIntensity: 0.35, color: 0xb8b4ac });
+  { // real rock surface ("Seaside Rock", Poly Haven CC0), about 1.6 m per repeat
+    const t = new THREE.TextureLoader().load('models/ground/rock_color.jpg'); t.colorSpace = THREE.SRGBColorSpace; t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    addCaustics(rockMat, false, { map: t, scale: 0.62, gain: 4.2 });
+  }
+  addChunked(rockGeos, rockMat);
   const coralMat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.75 }); addCaustics(coralMat);
-  reefRoot.add(new THREE.Mesh(mergeGeometries(coralGeos), coralMat));
+  addChunked(coralGeos, coralMat);
   const lattice = canvasTex(128, 128, (x, w, h) => { // sea-fan mesh: fine criss-cross branches with holes
     x.strokeStyle = '#fff'; x.lineWidth = 3; for (let i = -h; i < w + h; i += 9) { x.beginPath(); x.moveTo(i, 0); x.lineTo(i + h * 0.6, h); x.stroke(); x.beginPath(); x.moveTo(i, h); x.lineTo(i + h * 0.6, 0); x.stroke(); }
     x.lineWidth = 6; for (let i = 0; i < 7; i++) { x.beginPath(); x.moveTo(w / 2, h); x.lineTo(w * (i + 0.5) / 7, 0); x.stroke(); } });
   lattice.wrapS = lattice.wrapT = THREE.RepeatWrapping;
   const fanMat = new THREE.MeshStandardMaterial({ vertexColors: true, map: lattice, alphaMap: lattice, alphaTest: 0.4, side: THREE.DoubleSide, roughness: 0.8 }); addCaustics(fanMat);
-  if (fanGeos.length) reefRoot.add(new THREE.Mesh(mergeGeometries(fanGeos), fanMat));
+  if (fanGeos.length) addChunked(fanGeos, fanMat);
 }
 
 // ================= kelp (one merged mesh, GPU sway) =================
@@ -499,7 +565,7 @@ const nooks = [];       // shady gaps under rock overhangs: lionfish live in the
        transformed.x += sin(uTime * 0.9 + aPh + aH * 2.0) * 0.45 * s;
        transformed.z += cos(uTime * 0.7 + aPh * 1.3) * 0.3 * s;`);
   };
-  reefRoot.add(new THREE.Mesh(mergeGeometries(geos), mat));
+  addChunked(geos, mat);
 }
 
 // ================= reef details: starfish, urchins, shells, table corals, pebbles =================
@@ -546,7 +612,7 @@ const nooks = [];       // shady gaps under rock overhangs: lionfish live in the
     parts.push(colored(new THREE.DodecahedronGeometry(r, 0), new THREE.Color(v, v * 0.95, v * 0.85), M([x, onFloor(x, z, r * 0.3), z], [rand(0, 6), rand(0, 6), 0], [1, rand(0.5, 0.9), 1])));
   }
   const detailMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6 }); addCaustics(detailMat);
-  reefRoot.add(new THREE.Mesh(mergeGeometries(parts), detailMat));
+  addChunked(parts, detailMat);
 }
 // deep-water backdrop: bright toward the surface, dark blue below
 const waterDome = new THREE.Mesh(new THREE.SphereGeometry(120, 32, 16), new THREE.ShaderMaterial({
@@ -581,7 +647,7 @@ surfaceTex.wrapS = surfaceTex.wrapT = THREE.RepeatWrapping; surfaceTex.repeat.se
 {
   // the water surface seen from below: a bright "window" of sky straight overhead (Snell's window),
   // mirror-like dark water toward the edges, and moving ripples
-  const s = new THREE.Mesh(new THREE.PlaneGeometry(700, 700), new THREE.ShaderMaterial({
+  const s = new THREE.Mesh(new THREE.PlaneGeometry(1000, 1000), new THREE.ShaderMaterial({
     side: THREE.DoubleSide, fog: false, depthWrite: false,
     uniforms: { uTime: timeU, deep: { value: new THREE.Color(0x0b4a86) }, sky: { value: new THREE.Color(0xd8f6ff) }, haze: { value: WATER } },
     vertexShader: 'varying vec3 vW; void main(){ vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }',
@@ -933,6 +999,8 @@ function buildLion(sp) {
   });
 }
 for (const k in SPECIES) if (!SPECIES[k].glbOnly) buildFishGeos(SPECIES[k]);
+// Only lionfish may be speared (they're invasive). Every other fish here is protected: your spear passes right by them.
+for (const k in SPECIES) if (!SPECIES[k].lion) SPECIES[k].protect = true;
 
 // ---- real fish models (3D Fish Pack, CC0). Each is turned head-forward (+Z), centred and scaled to 1 m long, then sized per species.
 // Until a model has loaded, the tang and lionfish use the built-in fish above; the new species wait for theirs.
@@ -949,7 +1017,16 @@ const fishModelsReady = Promise.all([...new Set(Object.values(SPECIES).map(s => 
     for (const key in SPECIES) { const sp = SPECIES[key]; if (sp.glb !== n) continue; // real proportions for hit size, tube fit and the weigh board
       sp.w = sp.gl * glbFish[n].size.x; sp.h = sp.gl * glbFish[n].size.y; sp.l = sp.gl * glbFish[n].size.z;
       sp.radius = Math.max(sp.h * 0.6, sp.l * 0.38, sp.w * 0.3) + 0.05; }
+    // a lighter copy of the same fish for when it's further away (models/fish/low, same texture layout)
+    new GLTFLoader().loadAsync(`models/fish/low/${n}.glb`).then(lo => {
+      let lm = null; lo.scene.traverse(o => { if (o.isMesh && !lm) lm = o; });
+      lo.scene.updateMatrixWorld(true);
+      const lg = lm.geometry.clone().applyMatrix4(lm.matrixWorld).rotateY(FISH_TURN[n] || 0);
+      lg.computeBoundingBox(); const lc = lg.boundingBox.getCenter(new THREE.Vector3()), ls = lg.boundingBox.getSize(new THREE.Vector3()), lk = 1 / Math.max(ls.x, ls.y, ls.z);
+      glbFish[n].low = lg.translate(-lc.x, -lc.y, -lc.z).scale(lk, lk, lk);
+    }).catch(() => {}); // without it, fish just use the detailed model at every distance
   }).catch(e => console.warn('fish model failed', n, e))));
+const FISH_LOD_DIST = 9; // metres: closer than this you see the detailed fish, further away the lighter one
 function glbMats(sp) { // one material per colour (lionfish have 5), made the first time it's needed
   if (sp.glbMats) return sp.glbMats;
   const M = glbFish[sp.glb];
@@ -967,16 +1044,45 @@ function arenaPoint(minY = 0.8, maxY = 7, rMax = 26, rMin = 0) {
   }
   const x = fishCenter.x * 0.8, z = fishCenter.z * 0.8; return new THREE.Vector3(x, floorH(x, z) + rand(minY, maxY), z);
 }
-const farPoint = (minY, maxY) => arenaPoint(minY, maxY, 38, 20); // out of sight in the haze
-function nearHome(minD, maxD) { // a rock (or wreck) top for a lionfish to hover by
-  let best = null, bd = Infinity;
-  for (let t = 0; t < 40; t++) { const h = rockTops[Math.random() * rockTops.length | 0], d = h.distanceTo(fishCenter); if (d >= minD && d <= maxD) return h; if (Math.abs(d - maxD) < bd) { bd = Math.abs(d - maxD); best = h; } }
-  return best;
+// is a point somewhere the player isn't looking? (new / moved fish only ever appear there, never in front of you)
+const _camFwd = new THREE.Vector3(), _sight = new THREE.Vector3();
+function outOfSight(p) {
+  camera.getWorldDirection(_camFwd); _sight.subVectors(p, head); const L = _sight.length();
+  return L < 0.001 || _sight.dot(_camFwd) / L < 0.1; // outside a wide cone in front of you
+}
+function farPoint(minY, maxY) { // open water out in the haze, where you aren't looking
+  for (let t = 0; t < 12; t++) { const p = arenaPoint(minY, maxY, 38, 20); if (outOfSight(p)) return p; }
+  return arenaPoint(minY, maxY, 38, 20);
+}
+// Pick a random spot from ALL the rocks that are the right distance away (and, for fish arriving from far away,
+// out of sight). Picking at random from every match spreads fish out, instead of piling them onto the same couple
+// of rocks in places where few rocks are around.
+function pickSpot(list, posOf, minD, maxD, hide) {
+  for (const [lo, hi] of [[minD, maxD], [minD, maxD * 1.8]]) { // widen the ring if nothing fits
+    const ok = [];
+    for (const it of list) { const p = posOf(it), d = p.distanceTo(fishCenter); if (d >= lo && d <= hi && (!hide || outOfSight(p))) ok.push(it); }
+    if (ok.length) return ok[Math.random() * ok.length | 0];
+  }
+  return null;
+}
+// a random rock spot close to a given point (where a fish arrived), or null if there's none nearby
+function spotNear(list, posOf, p, maxD) {
+  const ok = []; for (const it of list) if (posOf(it).distanceTo(p) <= maxD) ok.push(it);
+  return ok.length ? ok[Math.random() * ok.length | 0] : null;
+}
+// A fish arriving from far away: it turns up in OPEN WATER somewhere out of sight (never on a rock), then takes
+// a rock near where it arrived as its new home and swims there itself.
+function arriveFish(f) {
+  const p = farPoint(1, 4); f.g.position.copy(p); f.vel.set(0, 0, 0);
+  if (f.sp.lion) f.home = spotNear(rockTops, h => h, p, 14) || p.clone();
+  else if (!f.sp.ambient && !f.sp.bottom) f.rock = spotNear(rocks, r => r.c, p, 14);
+  pickTarget(f);
+}
+function nearHome(minD, maxD) { // a rock (or wreck / cave) spot for a lionfish to hover by
+  return pickSpot(rockTops, h => h, minD, maxD, minD > 10) || farPoint(0.8, 2.5);
 }
 function nearRock(minD, maxD) { // a rock (or bit of wreck) for a reef fish to live around and hide behind
-  let best = null, bd = Infinity;
-  for (let t = 0; t < 40; t++) { const r = rocks[Math.random() * rocks.length | 0], d = r.c.distanceTo(fishCenter); if (d >= minD && d <= maxD) return r; if (Math.abs(d - maxD) < bd) { bd = Math.abs(d - maxD); best = r; } }
-  return best;
+  return pickSpot(rocks, r => r.c, minD, maxD, minD > 10);
 }
 // keep a point outside every rock (each rock is treated as its real stretched, turned shape + a margin).
 // Returns true if it had to be pushed out.
@@ -1005,18 +1111,21 @@ function rockPush(p, margin) {
 }
 function relocateFish(f) { // a fish far behind you reappears somewhere ahead, out of sight
   if (f.sp.zone) return; // zone fish stay home; they're there when you swim back
-  if (f.sp.bottom) { f.g.position.copy(floorPoint(fishCenter, 20, 38)); pickTarget(f); }
+  if (f.sp.bottom) { const p = farPoint(0.5, 1); f.g.position.copy(floorPoint(p, 0, 1)); pickTarget(f); }
   else if (f.sp.ambient) { f.g.position.copy(farPoint(4, 8)); pickTarget(f); }
-  else if (f.sp.lion) { f.home = nearHome(18, 38); f.g.position.copy(f.home).add(_v1.set(rand(-1, 1), rand(0.3, 1), rand(-1, 1))); pickTarget(f); }
-  else if (!f.school) { f.rock = nearRock(18, 38); f.g.position.copy(f.rock.c).add(_v1.set(rand(-1, 1), f.rock.r + rand(0.3, 1), rand(-1, 1))); pickTarget(f); }
+  else if (!f.school) arriveFish(f);
   f.vel.set(0, 0, 0);
 }
 // builds one fish model (used for live fish and for the fish shown on the dock)
 function buildFishGroup(sp, variant = Math.random() * 99 | 0) {
   const g = new THREE.Group();
   if (glbFish[sp.glb]) { // the real model
-    const mats = glbMats(sp), body = new THREE.Mesh(glbFish[sp.glb].geo, mats[variant % mats.length]);
-    body.scale.setScalar(sp.gl); g.add(body);
+    const M = glbFish[sp.glb], mats = glbMats(sp), mat = mats[variant % mats.length], body = new THREE.Mesh(M.geo, mat);
+    body.scale.setScalar(sp.gl);
+    if (M.low) { // detailed up close, lighter further away (three.js swaps them by distance every frame)
+      const lod = new THREE.LOD(), far = new THREE.Mesh(M.low, mat); far.scale.setScalar(sp.gl);
+      lod.addLevel(body, 0); lod.addLevel(far, FISH_LOD_DIST); g.add(lod);
+    } else g.add(body);
     const tail = new THREE.Group(); g.add(tail); return { g, tail, fans: [] };
   }
   const body = new THREE.Mesh(sp.bodyGeo || bodyGeo, sp.mat); body.scale.set(sp.w, sp.h, sp.l); g.add(body);
@@ -1044,12 +1153,13 @@ function makeFish(sp, pos, school = null) {
     const mk = new THREE.Sprite(new THREE.SpriteMaterial({ map: markerTex, depthTest: false, transparent: true, fog: false, toneMapped: false }));
     mk.scale.setScalar(0.3); mk.position.y = 0.45; mk.visible = false; mk.renderOrder = 10; g.add(mk); g.userData.marker = mk;
   }
-  const sc = Math.pow(Math.random(), 1.6) * 0.6 + 0.75; // most fish average, a few big ones (0.75x - 1.35x)
+  // most fish average, a few big ones (0.75x - 1.35x), and very rarely (3%) a giant up to 1.6x (a 150 cm grouper!)
+  const sc = Math.random() < 0.03 ? rand(1.35, 1.6) : Math.pow(Math.random(), 1.6) * 0.6 + 0.75;
   g.scale.setScalar(sc);
   g.position.copy(pos); g.rotation.y = rand(0, 6.28);
   reefRoot.add(g);
   const f = { g, sp, tail, fans, school, vel: new THREE.Vector3(), target: pos.clone(), retarget: 0, phase: rand(0, 6), state: 'swim', size: sc, variant,
-              offset: new THREE.Vector3(rand(-1.2, 1.2), rand(-0.6, 0.6), rand(-1.2, 1.2)), r: sp.radius * sc, home: null };
+              offset: new THREE.Vector3(rand(-1.2, 1.2), rand(-0.6, 0.6), rand(-1.2, 1.2)), r: sp.radius * sc * 0.75, home: null }; // you have to actually hit the body
   if (sp.zone) f.home = zonePoint(sp);
   else if (sp.lion) f.home = nearHome(2, 30);
   else if (sp.bottom || sp.ambient) f.home = null;
@@ -1102,13 +1212,15 @@ function spawnSpecies(key, initial) {
   if (sp.zone) { const f = makeFish(sp, new THREE.Vector3()); f.g.position.copy(f.home); pickTarget(f); return f; }
   if (sp.bottom) { const f = makeFish(sp, floorPoint(fishCenter, initial ? 4 : 20, initial ? 28 : 38)); pickTarget(f); return f; }
   if (sp.ambient) { const f = makeFish(sp, initial ? arenaPoint(4, 8, 40, 15) : farPoint(4, 8)); pickTarget(f); return f; }
+  if (!initial) { const f = makeFish(sp, new THREE.Vector3(), null); arriveFish(f); return f; } // a new fish swims in from out of sight
   if (sp.lion) {
     const f = makeFish(sp, new THREE.Vector3(), null);
-    if (!initial) f.home = nearHome(18, 38);
     f.g.position.copy(f.home).add(_v1.set(rand(-1, 1), rand(0.3, 1), rand(-1, 1))); pickTarget(f); return f;
   }
-  const f = makeFish(sp, new THREE.Vector3()); f.rock = initial ? nearRock(2, 30) : nearRock(18, 38); // reef fish start at their home rock
-  f.g.position.copy(f.rock.c).add(_v1.set(rand(-1, 1), f.rock.r + rand(0.3, 1), rand(-1, 1))); pickTarget(f); return f;
+  const f = makeFish(sp, new THREE.Vector3()); f.rock = nearRock(2, 30); // at the start of a dive, reef fish are already at their home rocks
+  if (f.rock) f.g.position.copy(f.rock.c).add(_v1.set(rand(-1, 1), f.rock.r + rand(0.3, 1), rand(-1, 1)));
+  else f.g.position.copy(arenaPoint(0.8, 4));
+  pickTarget(f); return f;
 }
 function removeFish(f) {
   reefRoot.remove(f.g); const i = fishes.indexOf(f); if (i >= 0) fishes.splice(i, 1);
@@ -1118,14 +1230,16 @@ const respawnQ = [];
 function populate() {
   for (const f of [...fishes]) removeFish(f);
   schools.length = 0; respawnQ.length = 0; fishCenter.copy(SPAWN);
-  for (const [key, n] of [['tang', 8], ['tang', 8], ['yellowtail', 8]]) schools.push({ sp: SPECIES[key], target: arenaPoint(1.5, 5, 22), timer: rand(3, 8), members: 0, want: n });
+  const N = n => settings.gfx === 'low' ? Math.max(1, Math.round(n * 0.65)) : n; // Low graphics (Quest 2): about a third fewer fish
+  // fewer fish than before (a full tube is 10 fish), and the big ones are rare
+  for (const [key, n] of [['tang', 6], ['tang', 5], ['yellowtail', 6]]) schools.push({ sp: SPECIES[key], target: arenaPoint(1.5, 5, 22), timer: rand(3, 8), members: 0, want: N(n) });
   for (const s of schools) for (let i = 0; i < s.want; i++) spawnSpecies(s.sp.key, true);
-  for (let i = 0; i < 5; i++) spawnSpecies('parrot', true);
-  for (let i = 0; i < 3; i++) spawnSpecies('grouper', true);
-  for (let i = 0; i < 12; i++) spawnSpecies('lion', true);
+  for (let i = 0; i < N(3); i++) spawnSpecies('parrot', true);
+  for (let i = 0; i < (Math.random() < 0.4 ? 2 : 1); i++) spawnSpecies('grouper', true);
+  for (let i = 0; i < N(11); i++) spawnSpecies('lion', true); // the only fish you may spear
   // the new species need their models; if one failed to load it's simply left out
-  for (const [key, n] of [['clown', 6], ['puffer', 3], ['flounder', 4], ['moray', 3], ['mandarin', 6], ['seahorse', 8], ['shark', 2], ['manta', 1]])
-    if (glbFish[SPECIES[key].glb]) for (let i = 0; i < n; i++) spawnSpecies(key, true);
+  for (const [key, n] of [['clown', 4], ['puffer', 2], ['flounder', 3], ['moray', 1], ['mandarin', 4], ['seahorse', 8], ['shark', 2], ['manta', 1]])
+    if (glbFish[SPECIES[key].glb]) for (let i = 0; i < N(n); i++) spawnSpecies(key, true);
 }
 
 // ================= hands, speargun, dive light =================
@@ -1158,6 +1272,50 @@ const poleGripMat = new THREE.MeshStandardMaterial({ color: 0x23272e, roughness:
     const tip = new THREE.Mesh(new THREE.ConeGeometry(0.0032, 0.022, 6), steel); tip.position.copy(to); tip.quaternion.setFromUnitVectors(UP, to.clone().sub(from).normalize()); pole.add(tip);
     pole.add(cylBetween(to.clone().add(new THREE.Vector3(0, 0, 0.012)), to.clone().add(new THREE.Vector3(Math.cos(a) * 0.012, Math.sin(a) * 0.012, 0.035)), 0.0016, steel));
   }
+}
+// ---- dropping the spear (VR: you have to keep holding GRIP). Let go and it sinks to the sea floor;
+// swim down and grip it to pick it back up. Unstuck in the menu also gives it back. ----
+const spearDrop = { on: false, g: new THREE.Group(), vel: new THREE.Vector3(), parts: [] };
+const hold = { t: 0, rLoose: 0, lLoose: 0, kick: 0 }; // time into the dive, how long each grip has been let go, wrist kick after a shot
+function dropSpear() {
+  if (spearDrop.on || game.mode !== 'dive') return;
+  if (!['loaded', 'unloaded', 'holding', 'cocking'].includes(spear.state)) return; // gun spear out on its rope: wait until it's back
+  if (spear.fish) releaseFish();
+  if (spear.state === 'cocking') { spear.state = 'loaded'; spear.off = 0; pole.position.z = 0; }
+  const G = spearDrop.g; handR.updateMatrixWorld(true); handR.matrixWorld.decompose(G.position, G.quaternion, _s1); G.scale.set(1, 1, 1);
+  reefRoot.add(G); G.updateMatrixWorld(true);
+  spearDrop.parts = [pole, gunG, spearG].filter(o => o.visible).map(o => ({ o, parent: o.parent, p: o.position.clone(), q: o.quaternion.clone() }));
+  for (const P of spearDrop.parts) G.attach(P.o);
+  bandStrands.forEach(b => (b.visible = false));
+  spearDrop.on = true; spearDrop.vel.set(0, -0.2, 0);
+  buzz('right', 0.4, 60); tone('sine', 300, 160, 0.12, 0.12);
+  popup('Spear dropped · grip it to pick it up', G.position.clone().add(_v1.set(0, 0.3, 0)), '#ffb020');
+}
+function pickUpSpear() {
+  if (!spearDrop.on) return;
+  for (const P of spearDrop.parts) { P.parent.add(P.o); P.o.position.copy(P.p); P.o.quaternion.copy(P.q); }
+  spearDrop.parts = []; reefRoot.remove(spearDrop.g); spearDrop.on = false;
+  applyGear(); buzz('right', 0.6, 60);
+}
+function updateSpearDrop(dt) { // sinks slowly, then lies flat on the sand
+  if (!spearDrop.on) return;
+  const G = spearDrop.g, p = G.position, fy = floorH(p.x, p.z) + 0.03;
+  spearDrop.vel.y -= 1.4 * dt; spearDrop.vel.multiplyScalar(Math.exp(-1.0 * dt)); p.addScaledVector(spearDrop.vel, dt);
+  if (p.y <= fy + 0.02) {
+    p.y = Math.max(p.y, fy); spearDrop.vel.set(0, 0, 0);
+    _v1.set(0, 0, -1).applyQuaternion(G.quaternion); _v1.y = 0; if (_v1.lengthSq() < 1e-4) _v1.set(1, 0, 0); _v1.normalize();
+    _m1.lookAt(_v2.set(0, 0, 0), _v1, UP); _q1.setFromRotationMatrix(_m1); G.quaternion.slerp(_q1, 1 - Math.exp(-dt * 3));
+  }
+}
+const _spBox = new THREE.Box3();
+function nearDroppedSpear() { handR.getWorldPosition(_v3); return _spBox.setFromObject(spearDrop.g).expandByScalar(0.2).containsPoint(_v3); }
+// VR: keep holding GRIP on both hands. Let go of the spear grip -> the spear drops; let go of the tube grip -> the tube drops.
+function updateHolding(dt) {
+  if (!renderer.xr.isPresenting || game.mode !== 'dive' || game.state !== 'playing') return;
+  hold.t += dt; const grace = hold.t < 3; // a moment at the start of the dive to take hold
+  if (!spearDrop.on) { if (input.right.grip) hold.rLoose = 0; else if (!grace && (hold.rLoose += dt) > 0.3) dropSpear(); }
+  else if (pressed('right', 'grip') && nearDroppedSpear()) pickUpSpear();
+  if (tubeFree.state === 'hand') { if (input.left.grip || leftOnGun()) hold.lLoose = 0; else if (!grace && (hold.lLoose += dt) > 0.3) dropTube(); }
 }
 // rubber sling: two red strands from the back of the pole to your thumb; they stretch when you pull back
 const bandMat = new THREE.MeshStandardMaterial({ color: 0xc8261e, roughness: 0.6 });
@@ -1301,6 +1459,48 @@ const armMats = [
   new THREE.MeshStandardMaterial({ color: 0xc4c8cc, roughness: 0.85, bumpMap: gloveTex, bumpScale: 1 }), // glove
   new THREE.MeshStandardMaterial({ color: 0x2c3138, roughness: 0.7 }),                                 // glove cuff
 ];
+// Detailed wetsuit and gloves, painted in the shader from each point's place on the arm (no texture files needed):
+//  sleeve: knit neoprene grain, a teal panel down the back of the forearm with white stitched seams, a second
+//          seam on the inside, a ribbed cuff band at the wrist, a small logo patch, and lighter scuffed wear;
+//  glove:  the chosen colour on the back with knuckle seams, a dark grippy palm covered in raised dots
+function wetsuitShader(mat, part) {
+  mat.onBeforeCompile = sh => {
+    sh.vertexShader = 'attribute vec2 aRound; varying vec2 vRound; varying vec3 vLP;\n' + sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nvRound = aRound; vLP = position;');
+    sh.fragmentShader = 'varying vec2 vRound; varying vec3 vLP;\n' + sh.fragmentShader.replace('#include <color_fragment>', `#include <color_fragment>
+  {
+    float z = vLP.z, a = atan(vRound.y, vRound.x);
+    // angular distance from a direction around the arm, in radians (0..pi)
+    #define ANGD(t) abs(mod(a - (t) + 3.14159, 6.28318) - 3.14159)
+    float knit = 0.96 + 0.04 * sin(z * 900.0 + a * 60.0) * sin(z * 700.0 - a * 70.0);              // fine knit grain
+    float wear = 0.5 + 0.5 * sin(z * 37.0 + a * 3.0) * sin(z * 23.0 - a * 5.0);                     // broad scuffs
+    ${part === 'sleeve' ? `
+    float dBack = ANGD(-1.5708), back = cos(dBack);                                                  // back of the forearm
+    vec3 c = vec3(0.05, 0.055, 0.065);                                                               // black neoprene
+    float panel = 1.0 - smoothstep(1.0, 1.04, dBack);
+    c = mix(c, vec3(0.04, 0.32, 0.38), panel);                                                       // teal back panel (about 115 degrees wide)
+    float edge = 1.0 - smoothstep(0.0, 0.035, abs(dBack - 1.02));                                    // thin seams along its edges
+    float inner = 1.0 - smoothstep(0.0, 0.035, ANGD(1.5708));                                        // thin seam on the inside
+    float dash = step(0.45, fract(z * 160.0));                                                       // stitches
+    c = mix(c, vec3(0.72, 0.74, 0.76), max(edge, inner) * dash * 0.85);
+    float cuff = 1.0 - smoothstep(${(WRIST_Z_SLEEVE + 0.006).toFixed(3)}, ${(WRIST_Z_SLEEVE + 0.012).toFixed(3)}, z);   // ribbed cuff from the glove up
+    c = mix(c, vec3(0.1, 0.11, 0.12) * (0.85 + 0.15 * sin(z * 900.0)), cuff);                       // ribbed cuff band
+    float logo = step(abs(z - 0.245), 0.018) * step(0.82, back);                                   // logo patch on the panel
+    float bars = step(0.5, fract(z * 85.0));
+    c = mix(c, vec3(0.92, 0.9, 0.8), logo * bars * 0.9);
+    diffuseColor.rgb = c * knit * (0.9 + 0.2 * wear);` : `
+    float palm = 1.0 - smoothstep(1.1, 1.35, ANGD(1.5708));                                          // palm side
+    float dots = step(0.55, sin(z * 420.0) * sin(a * 40.0));                                         // raised grip dots
+    vec3 palmC = vec3(0.12, 0.13, 0.14) * (1.0 + 0.6 * dots);
+    float knuckle = (1.0 - smoothstep(0.0, 0.004, abs(z - 0.028))) * (1.0 - palm);                   // seam across the knuckles
+    vec3 c = mix(diffuseColor.rgb * (0.92 + 0.08 * wear), palmC, palm);
+    c = mix(c, c * 0.55, knuckle);
+    diffuseColor.rgb = c * knit;`}
+  }`);
+  };
+}
+const WRIST_Z_SLEEVE = 0.158; // where the sleeve starts (after the glove's cuff)
+wetsuitShader(armMats[0], 'sleeve'); wetsuitShader(armMats[1], 'glove'); wetsuitShader(armMats[2], 'sleeve'); // (the cuff too, so no zig-zag edge)
+for (const k of [0, 2]) { armMats[k].roughness = 0.5; armMats[k].color.set(0xffffff); } // the shader paints the colours
 const arms = { left: null, right: null };
 const armManager = new THREE.LoadingManager();
 armManager.setURLModifier(url => (/hand/i.test(url) && /\.png$/i.test(url) ? 'models/hand_texture.png' : url));
@@ -1336,6 +1536,25 @@ new FBXLoader(armManager).load('models/arms_low_poly.fbx', obj => {
     g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
     const s = ARM.length / len;
     g.scale(s, s, s); g.rotateY(Math.PI); // fingers point forward (-Z), forearm runs back toward you
+    { // aRound (see above): angle around the forearm's centre line, measured in the final arm space
+      const P2 = g.attributes.position, n = P2.count; let cx = 0, cy = 0, k = 0;
+      for (let i = 0; i < n; i++) if (P2.getZ(i) > 0.14) { cx += P2.getX(i); cy += P2.getY(i); k++; }
+      cx /= Math.max(1, k); cy /= Math.max(1, k);
+      // stored as a direction (not an angle), so it blends smoothly across triangles all the way round
+      const dir = new Float32Array(n * 2); for (let i = 0; i < n; i++) { const dx = P2.getX(i) - cx, dy = P2.getY(i) - cy, L = Math.hypot(dx, dy) || 1; dir[i * 2] = dx / L; dir[i * 2 + 1] = dy / L; }
+      g.setAttribute('aRound', new THREE.BufferAttribute(dir, 2));
+      // smooth shading: the model is low-poly, so give every corner the average facing of all triangles that meet
+      // there (the lighting then flows round the arm instead of showing each flat triangle as a dark spike)
+      const acc = new Map(), key = i => `${Math.round(P2.getX(i) * 2000)},${Math.round(P2.getY(i) * 2000)},${Math.round(P2.getZ(i) * 2000)}`;
+      const A = new THREE.Vector3(), B = new THREE.Vector3(), C = new THREE.Vector3(), fn = new THREE.Vector3();
+      for (let t = 0; t < n; t += 3) {
+        A.fromBufferAttribute(P2, t); B.fromBufferAttribute(P2, t + 1); C.fromBufferAttribute(P2, t + 2);
+        fn.subVectors(C, B).cross(B.clone().sub(A)).negate(); // area-weighted face normal
+        for (let j = 0; j < 3; j++) { const k = key(t + j), s = acc.get(k); if (s) s.add(fn); else acc.set(k, fn.clone()); }
+      }
+      const N2 = g.attributes.normal;
+      for (let i = 0; i < n; i++) { const s = acc.get(key(i)).clone().normalize(); if (s.dot(B.fromBufferAttribute(N2, i)) < 0) s.negate(); N2.setXYZ(i, s.x, s.y, s.z); }
+    }
     const m = new THREE.Mesh(g, armMats), holder = new THREE.Group();
     holder.add(m); holder.position.copy(ARM.offset); holder.rotation.z = ARM.roll[hand];
     (hand === 'left' ? handL : handR).add(holder); arms[hand] = holder;
@@ -1587,13 +1806,16 @@ const store = {
 let saves = store.get(SAVE_KEY, []);
 if (!Array.isArray(saves)) saves = [];
 let cur = null; // the save being played
-const settings = Object.assign({ vol: 0.8, turn: 'snap30', speed: 'normal', gfx: 'high', water: 'normal', fov: 60, height: 0, spear: 'normal', hand: 'right', glove: 'grey', time: 'day' }, store.get(SET_KEY, {}));
+// older / slower headsets (Quest 2, Quest 1) start on Low graphics; Quest 3, 3S and Pro start on High (players can change it)
+const SLOW_HEADSET = /Quest/i.test(navigator.userAgent) && !/Quest (3|Pro)/i.test(navigator.userAgent);
+const settings = Object.assign({ vol: 0.8, turn: 'snap30', speed: 'normal', gfx: SLOW_HEADSET ? 'low' : 'high', water: 'normal', fov: 60, height: 0, spear: 'normal', hand: 'right', glove: 'grey', time: 'day', arm: 1 }, store.get(SET_KEY, {}));
 const WATER_FOG = { clear: 0.042, normal: 0.056, murky: 0.075 };       // how far you can see underwater
 function applyWater() { reefFog.density = WATER_FOG[settings.water] || 0.03; }
-function applyGfx() { // Low = no shadows and lower resolution, for more speed
+function applyGfx() { // Low (best for Quest 2) = no shadows, fewer pixels in VR, fewer fish, fewer lantern lights
   const low = settings.gfx === 'low';
   if (!renderer.xr.isPresenting) renderer.setPixelRatio(low ? 1 : Math.min(devicePixelRatio, 2));
   sun.castShadow = !low && dockRoot.visible;
+  applyTime();
 }
 // view & spear: field of view (computer only, a headset sets its own), your height, and how long the pole spear is
 const SPEAR_LEN = { short: 0.65, normal: 0.8, long: 1.0 };
@@ -1605,6 +1827,43 @@ function applyHands() {
   if (!arms.left || !arms.right) return;
   const lh = settings.hand === 'left';
   (lh ? handR : handL).add(arms.left); (lh ? handL : handR).add(arms.right);
+  for (const holder of [arms.left, arms.right]) poseArm(holder, holder.userData.curl || 0, true);
+}
+// Shape one arm: arm length (stretch only the forearm, past the wrist, so the hand keeps its size) and finger curl
+// (0 = open hand, 1 = fist). The model has no finger bones, so the finger part of the mesh is bent at the knuckles.
+const WRIST_Z = 0.12, KNUCKLE_Z = 0.02, FINGER_LEN = 0.08, CURL_SIGN = 1;
+function poseArm(holder, curl, force) {
+  const geo = holder.children[0].geometry, pos = geo.attributes.position, nor = geo.attributes.normal;
+  if (!pos.orig) { pos.orig = pos.array.slice(); nor.orig = nor.array.slice(); }
+  if (!force && Math.abs((holder.userData.shown ?? -1) - curl) < 0.02) return; // nothing visible changed
+  holder.userData.shown = curl;
+  const k = settings.arm || 1, o = pos.orig, a = pos.array, no = nor.orig, na = nor.array;
+  for (let i = 0; i < a.length; i += 3) {
+    let y = o[i + 1], z = o[i + 2], ny = no[i + 1], nz = no[i + 2];
+    if (z > WRIST_Z) z = WRIST_Z + (z - WRIST_Z) * k;
+    else if (z < KNUCKLE_Z && curl > 0) { // fingers: bend more toward the tips (normals turn with them, so shading stays smooth)
+      const t = Math.min(1, (KNUCKLE_Z - z) / FINGER_LEN), ang = CURL_SIGN * curl * 1.6 * t, dz = z - KNUCKLE_Z, cs = Math.cos(ang), sn = Math.sin(ang);
+      const py = y * cs - dz * sn, pz = y * sn + dz * cs; y = py; z = KNUCKLE_Z + pz;
+      const qy = ny * cs - nz * sn, qz = ny * sn + nz * cs; ny = qy; nz = qz;
+    }
+    a[i + 1] = y; a[i + 2] = z; na[i + 1] = ny; na[i + 2] = nz;
+  }
+  pos.needsUpdate = true; nor.needsUpdate = true; geo.computeBoundingSphere();
+}
+// hand animation: each hand closes around what it holds, and closes or opens with the grip / trigger
+function updateHandPose(dt) {
+  if (!arms.left || !arms.right) return;
+  const lh = settings.hand === 'left', spearArm = lh ? arms.left : arms.right, tubeArm = lh ? arms.right : arms.left;
+  hold.kick *= Math.exp(-dt * 7); // wrist kick after a shot settles back
+  spearArm.rotation.x = -hold.kick * 0.35; gunG.rotation.x = hold.kick * 0.18;
+  const want = new Map([
+    [spearArm, spearDrop.on ? 0.12 + (input.right.grip ? 0.75 : 0) : 0.72 + (input.right.trigger ? 0.2 : 0)], // wrapped around the spear / gun
+    [tubeArm, tubeFree.state === 'hand' ? 0.7 : 0.12 + (input.left.grip ? 0.75 : 0) + (input.left.trigger ? 0.1 : 0)], // holding the tube, or open
+  ]);
+  for (const [arm, w] of want) {
+    const c = arm.userData.curl ?? 0; arm.userData.curl = c + (w - c) * Math.min(1, dt * 14);
+    poseArm(arm, arm.userData.curl);
+  }
 }
 // colour of your gloves (or bare skin)
 const GLOVES = {
@@ -1613,6 +1872,10 @@ const GLOVES = {
 };
 function applyView() {
   applyHands();
+  if (settings.tubeHold && settings.tubeHold.length === 7) { // the grip saved in the tube grip setup
+    const t = settings.tubeHold; TUBE_HOLD.compose(new THREE.Vector3(t[0], t[1], t[2]), new THREE.Quaternion(t[3], t[4], t[5], t[6]), new THREE.Vector3(1, 1, 1));
+    if (tubeFree.state === 'hand' && game.mode !== 'tubesetup') applyTubeHold();
+  }
   { const g = GLOVES[settings.glove] || GLOVES.grey, m = armMats[1]; m.color.set(g.c); m.bumpScale = settings.glove === 'skin' ? 0.15 : 1; m.roughness = settings.glove === 'skin' ? 0.6 : 0.85; }
   camera.fov = settings.fov; camera.updateProjectionMatrix();
   if (!renderer.xr.isPresenting) camera.position.y = 1.6 + settings.height;
@@ -1687,6 +1950,7 @@ function placePlayer(pos, yaw) {
   rig.updateMatrixWorld(true); camera.getWorldPosition(head);
 }
 function resetSpear() {
+  if (spearDrop.on) return pickUpSpear(); // (that calls applyGear, which comes back here)
   if (spear.fish) { removeFish(spear.fish); spear.fish = null; }
   spear.state = 'loaded'; spear.cooldown = 0; spear.off = 0; spear.charge = 0; pole.position.z = 0;
 }
@@ -1694,13 +1958,14 @@ function startDive() {
   if (!cur) return;
   fadeThen(() => {
     game.mode = 'dive'; setWorld('reef'); teller.state = 'idle'; zoneNow = null;
-    Object.assign(game, { state: 'playing', paused: false, maxAir: maxAir(), lion: 0, fish: 0, diveCoins: 0, stingCd: 0, sonar: 0, sonarCd: 0 });
+    Object.assign(game, { state: 'playing', paused: false, tube: 0, bag: 0, maxAir: maxAir(), lion: 0, fish: 0, diveCoins: 0, stingCd: 0, sonar: 0, sonarCd: 0 });
+    hold.t = 0; hold.rLoose = hold.lLoose = 0;
     game.air = game.maxAir;
     cur.stats.dives++; writeSaves();
     resetSpear(); resetTube(); populate();
     placePlayer(SPAWN, 0); sfx.splash();
-    showMsg(['DIVE!', 'Spear the invasive LIONFISH (worth the most)', "Don't touch their spines: they sting!",
-             'Hold trigger: pull back · let go: shoot · L trigger: sonar', 'L grip: tube · Y: tube back · B / stick click: menu'], 7);
+    showMsg(['DIVE!', 'Spear ONLY the invasive LIONFISH: others are protected', "Don't touch their spines: they sting!",
+             'HOLD GRIP on both hands to keep your spear and tube', 'Trigger: shoot · Y: tube back · B / stick click: menu'], 8);
   });
 }
 function endDive(reason) {
@@ -1721,12 +1986,13 @@ function goDock(spot = 'teller') {
 
 // trigger: a pole spear starts pulling back (stretching the band); a speargun fires its spear on a line
 function fire() {
-  if (spear.state !== 'loaded' || spear.cooldown > 0 || game.state !== 'playing') return;
+  if (spear.state !== 'loaded' || spear.cooldown > 0 || game.state !== 'playing' || spearDrop.on) return;
   const G = gear();
   if (G.type === 'gun') {
     handR.getWorldQuaternion(_q1);
     spear.vel3.set(0, 0, -1).applyQuaternion(_q1).multiplyScalar(G.speed * (1 + 0.1 * lvl('bands')));
     spear.state = 'flying'; sfx.fire(); buzz('right', 0.9, 70); emitBubbles(gunTip, 12, 0.04, 0.8);
+    hold.kick = 1; // recoil: the gun and your wrist kick up
     return;
   }
   spear.state = 'cocking'; spear.charge = 0;
@@ -1779,6 +2045,7 @@ function updateSpear(dt) {
       if (Math.random() < 0.35) buzz('right', 0.1 + 0.3 * s.charge, 15);
     } else { // let go: the band fires the pole forward
       s.state = 'thrust'; s.vel = -(7 + 9 * s.charge) * reachMul; s.peak = -(0.9 + 1.9 * s.charge) * reachMul;
+      hold.kick = 0.5 + 0.5 * s.charge; // your wrist flicks as the band lets go
       sfx.fire(); buzz('right', 0.6 + 0.4 * s.charge, 60);
     }
   } else if (s.state === 'thrust') {
@@ -1894,27 +2161,45 @@ function updateGun(dt) {
 }
 
 // ---- stowing: push the speared fish through the tube's rubber flaps ----
-const stow = { progress: 0, prevD: null, need: 1, open: 0, sq: 0, hinted: false };
+// The tube holds TUBE_CAP fish. Fish of BIG_CM or longer don't fit at all: they go in the catch bag on your back
+// (reach over your shoulder with the fish), which holds BAG_CAP. Press A to let a fish go if there's no room.
+const TUBE_CAP = 10, BAG_CAP = 2, BIG_CM = 90;
+const stow = { progress: 0, prevD: null, need: 1, open: 0, sq: 0, hinted: false, big: false, warnT: 0 };
 function startHolding() {
   const f = spear.fish;
   spear.state = 'holding';
+  stow.big = REAL[f.sp.key][0] * f.size >= BIG_CM;
   // bigger fish take a little longer to squeeze through the flaps (seconds of touching the opening)
-  stow.need = clamp(0.25 + 0.12 * Math.pow(f.sp.h * f.size / 0.15, 1.1), 0.25, 0.55);
-  stow.progress = 0; stow.prevD = null;
-  if (!stow.hinted) {
+  stow.need = stow.big ? 0.8 : clamp(0.6 + 0.2 * Math.pow(f.sp.h * f.size / 0.15, 1.1), 0.6, 1.1); // seconds held in the opening
+  stow.progress = 0; stow.prevD = null; stow.warnT = 0;
+  if (stow.big) showMsg(['HUGE FISH!', 'Too big for the tube', 'Reach over your shoulder: put it in the catch bag on your back', `Back bag: ${game.bag}/${BAG_CAP} · A: let it go`], 5);
+  else if (!stow.hinted) {
     stow.hinted = true;
-    showMsg(['STOW YOUR FISH', 'Touch the fish or the spear to the tube\'s opening', 'Hold it there a moment and the fish goes in', 'Desktop: click to push it in'], 5);
+    showMsg(['STOW YOUR FISH', 'Push the fish (or the spear tip) into the tube\'s opening', `and hold it there · the tube holds ${TUBE_CAP} fish · A: let it go`, 'Desktop: click to push it in'], 5);
   }
+}
+function releaseFish() { // let the speared fish go (no room for it)
+  const f = spear.fish; if (!f) return;
+  f.state = 'swim'; f.g.scale.setScalar(f.size); f.vel.set(rand(-1, 1), 0.5, rand(-1, 1)); f.retarget = 0;
+  spear.fish = null; spear.state = gear().type === 'gun' ? 'unloaded' : 'loaded'; spear.charge = 0; spear.cooldown = 0.3;
+  emitBubbles(f.g.position, 10, 0.05, 0.5); popup('Let it go', f.g.position.clone().add(_v1.set(0, 0.2, 0)), '#bff3ff');
 }
 const _sHand = new THREE.Vector3();
 function stowUpdate(dt) {
   const f = spear.fish; if (!f) { spear.state = 'loaded'; return; }
+  if (pressed('right', 'a')) return releaseFish();
+  stow.warnT -= dt;
+  const full = stow.big ? game.bag >= BAG_CAP : game.tube >= TUBE_CAP;
+  if (full) { // no room left: say so now and then, and let the player release it
+    if (stow.warnT <= 0) { stow.warnT = 3; popup(stow.big ? `Back bag full (${BAG_CAP}) · A: let it go` : `Tube full (${TUBE_CAP}) · surface to empty it · A: let it go`, f.g.position.clone().add(_v1.set(0, 0.3, 0)), '#ffb020'); }
+    return;
+  }
+  if (stow.big) return stowBig(f, dt);
   tubeG.updateMatrixWorld(true);
   const O = _v1.set(0, 0, TUBE.open).applyMatrix4(tubeG.matrixWorld);           // centre of the opening
-  // very forgiving: it counts if the fish, OR any part of the spear from your hand to the tip, touches the opening
+  // the fish has to be right at the opening, or the spear has to go INTO the opening (not just near it), and held there
   handR.getWorldPosition(_sHand);
-  const reach = TUBE.R + 0.16;
-  const touching = f.g.position.distanceTo(O) < reach + f.r * 0.5 || segDist(_sHand, spearTip, O) < TUBE.R + 0.06;
+  const touching = f.g.position.distanceTo(O) < TUBE.R + 0.04 + f.r * 0.3 || segDist(_sHand, spearTip, O) < TUBE.R * 0.6;
   stow.open = 0; stow.sq -= dt;
   if (touching) {
     stow.open = 1;
@@ -1926,7 +2211,7 @@ function stowUpdate(dt) {
     f.g.scale.set(f.size * (1 - 0.45 * k), f.size * (1 - 0.45 * k), f.size); // squeezed by the flaps
   } else {
     f.g.scale.setScalar(f.size);
-    stow.progress = Math.max(0, stow.progress - dt * 0.8);
+    stow.progress = Math.max(0, stow.progress - dt * 1.5); // slips back out if you pull away
   }
   if (stow.progress >= 1) { // it's in!
     const at = O.clone();
@@ -1934,8 +2219,23 @@ function stowUpdate(dt) {
     spear.state = gear().type === 'gun' ? 'unloaded' : 'loaded'; spear.charge = 0; // a speargun needs reloading after each fish
     tone('sine', 220, 90, 0.18, 0.3); emitBubbles(at, 14, 0.05, 0.6);
     buzz('left', 1, 90);
-    collect(f, at);
+    game.tube++; collect(f, at);
   }
+}
+// huge fish: bring it behind your head (over your shoulder) and hold it there a moment
+function stowBig(f, dt) {
+  camera.getWorldDirection(_v2); _v2.y = 0; _v2.normalize();
+  const rel = _v3.subVectors(f.g.position, head), behind = rel.dot(_v2);
+  const ok = (behind < 0.05 && rel.length() < 0.9) || (!renderer.xr.isPresenting && emuThrust.t > 0); // desktop: click
+  if (ok) {
+    stow.progress += dt / stow.need; buzz('right', 0.3, 25);
+    if (stow.progress >= 1 || !renderer.xr.isPresenting) {
+      const at = head.clone().addScaledVector(_v2, -0.3);
+      spear.fish = null; spear.cooldown = 0.3; spear.state = gear().type === 'gun' ? 'unloaded' : 'loaded'; spear.charge = 0;
+      tone('sine', 160, 70, 0.25, 0.35); emitBubbles(at, 18, 0.08, 0.6); buzz('right', 1, 120);
+      game.bag++; collect(f, at);
+    }
+  } else stow.progress = Math.max(0, stow.progress - dt);
 }
 function animateTube(dt) {
   const holding = spear.state === 'holding';
@@ -1955,6 +2255,7 @@ function dropTube() {
 // left grip: let go of the tube, or grab it again however your hand meets it (any angle, any part of the tube).
 // It stays in your hand exactly the way you grabbed it.
 function gripTube() {
+  if (tubeFree.state === 'hand' && game.mode === 'tubesetup') { scene.attach(tubeG); tubeFree.state = 'setup'; return buzz('left', 0.3, 40); } // let go to try again
   if (tubeFree.state === 'hand') return dropTube();
   tubeG.updateMatrixWorld(true); handL.getWorldPosition(_lh);
   const a = _v1.set(0, 0, TUBE.open).applyMatrix4(tubeG.matrixWorld), b = _v2.set(0, 0, TUBE.back).applyMatrix4(tubeG.matrixWorld);
@@ -1962,6 +2263,39 @@ function gripTube() {
     handL.attach(tubeG); tubeFree.state = 'hand';
     buzz('left', 0.6, 60); tone('sine', 520, 640, 0.08, 0.1);
   } else if (tubeFree.state === 'dropped') popup('Reach the tube to grab it · Y calls it back', _lh.clone().add(_v1.set(0, 0.2, 0)), '#bff3ff');
+}
+// ---- tube grip setup (Settings > View & Spear > SET TUBE GRIP): you stand in a dark empty space, the tube floats
+// in front of you; grab it any way you like with the left grip (grip again to let go and retry), then press A to
+// save that as how you always hold it, or B to cancel ----
+let setupPrev = null;
+function enterTubeSetup() {
+  if (game.paused || game.mode !== 'menu') return menuPanel.toast('Set the tube grip at the dock');
+  setupPrev = { bg: scene.background, fog: scene.fog };
+  game.mode = 'tubesetup'; menuPanel.mesh.visible = false;
+  dockRoot.visible = false; reefRoot.visible = false; scene.background = new THREE.Color(0x020406); scene.fog = null;
+  rig.updateMatrixWorld(true); camera.getWorldPosition(head); camera.getWorldDirection(_v1); _v1.y = 0; _v1.normalize();
+  scene.attach(tubeG); tubeFree.state = 'setup';
+  tubeG.quaternion.setFromEuler(new THREE.Euler(Math.PI / 2, 0, 0)); // standing up, opening on top
+  const open = head.clone().addScaledVector(_v1, 0.45).add(_v2.set(0, -0.35, 0));
+  tubeG.position.copy(open).sub(_v2.set(0, 0, TUBE.open).applyQuaternion(tubeG.quaternion));
+  showMsg(['TUBE GRIP', 'Grab the tube any way you like (left grip)', 'Grip again to let go and try again', 'A: save this grip · B: cancel'], 9999);
+  if (!renderer.xr.isPresenting) { handL.attach(tubeG); tubeFree.state = 'hand'; } // computer: it's just put in your hand
+}
+function exitTubeSetup(save) {
+  if (save) {
+    if (tubeFree.state !== 'hand') return popup('Grab the tube first', head.clone().add(_v1.set(0, -0.2, 0)).addScaledVector(camera.getWorldDirection(_v2), 0.8), '#ffb020');
+    TUBE_HOLD.compose(tubeG.position, tubeG.quaternion, new THREE.Vector3(1, 1, 1));
+    settings.tubeHold = [...tubeG.position.toArray(), ...tubeG.quaternion.toArray()]; writeSettings();
+    sfx.buy();
+  }
+  msg.visible = false;
+  scene.background = setupPrev.bg; scene.fog = setupPrev.fog; dockRoot.visible = true;
+  resetTube(); openMenu('view'); if (save) menuPanel.toast('Tube grip saved!');
+}
+function tubeSetupUpdate() {
+  if (pressed('left', 'grip')) gripTube();
+  if (pressed('right', 'a') || pressed('left', 'a')) exitTubeSetup(true);
+  else if (pressed('right', 'b')) exitTubeSetup(false);
 }
 function recallTube() {
   if (tubeFree.state !== 'dropped') return;
@@ -1999,10 +2333,10 @@ function collect(f, at = gunTip) {
   }
   game.diveCoins += m.coins;
   const pp = at.clone().add(_v1.set(0, 0.18, 0));
-  if (sp.lion) { game.lion++; game.air = Math.min(game.maxAir, game.air + 5); sfx.lion(); popup(`LIONFISH ${m.cm} cm  +5s air`, pp); }
+  if (sp.lion) { game.lion++; sfx.lion(); popup(`LIONFISH ${m.cm} cm`, pp); } // (no air bonus: your tank is your tank)
   else { game.fish++; sfx.collect(); popup(`${sp.name} ${m.cm} cm`, pp, '#bff3ff'); }
   buzz('right', 0.6, 80);
-  removeFish(f); respawnQ.push({ key: sp.key, t: rand(6, 12) });
+  removeFish(f); respawnQ.push({ key: sp.key, t: rand(45, 90) }); // a new fish of this kind turns up a while later
 }
 function sting(hand) {
   game.stingCd = 1.3; game.air = Math.max(0, game.air - 15); sfx.sting();
@@ -2071,7 +2405,10 @@ function zoneCheck(dt) {
   if (Z && Z !== zoneNow) { camera.getWorldDirection(_v1); _v1.y = 0; _v1.normalize(); popup(Z.name.toUpperCase(), head.clone().addScaledVector(_v1, 1.6).add(_v2.set(0, 0.25, 0)), '#bff3ff'); }
   if (Z) zoneNow = Z;
 }
+// fish that turn up from far away (moved ahead of you or new ones) arrive slowly: about one every 2 seconds at most
+const arrive = { budget: 2 };
 function updateFish(dt, t) {
+  arrive.budget = Math.min(2, arrive.budget + dt * 0.5);
   fishCenter.copy(head);
   for (const s of schools) {
     s.timer -= dt;
@@ -2088,7 +2425,7 @@ function updateFish(dt, t) {
   for (const f of fishes) {
     const p = f.g.position, sp = f.sp;
     if (f.state === 'speared') { f.tail.rotation.y = Math.sin(t * 30) * 0.7; continue; }
-    if (!f.school && p.distanceTo(head) > 55) relocateFish(f);
+    if (!f.school && p.distanceTo(head) > 55 && arrive.budget >= 1) { arrive.budget--; relocateFish(f); } // (a few at a time, never a flood)
     let tgt, hiding = false;
     const dh = p.distanceTo(head);
     const homeRock = f.rock || (f.school && f.school.rock);
@@ -2111,6 +2448,10 @@ function updateFish(dt, t) {
     des.multiplyScalar(dl > 1e-3 ? sp.speed * (hiding ? 2.6 : 1) * Math.min(1, dl / 1.5) / dl : 0);
     let panic = hiding ? 0.6 : 0;
     if (sp.hover || sp.lurk || sp.ambient || sp.bottom) {
+      if (sp.lion && dh < 1.8) { // lionfish drift away from you and turn their spines toward you, so you have to aim well
+        des.addScaledVector(_v3.subVectors(p, head).setY(0).normalize(), 0.5 * (1.8 - dh));
+        if (spearFlying && p.distanceTo(spearTip) < 1.5) des.addScaledVector(_v3.subVectors(p, spearTip).normalize(), 0.8);
+      }
       if (sp.lion && game.state === 'playing' && game.stingCd <= 0) {
         if (p.distanceTo(head) < f.r + 0.25) sting(null);
         else if (p.distanceTo(handPosL) < f.r + 0.06) sting('left');
@@ -2151,7 +2492,7 @@ function updateFish(dt, t) {
     }
     if (f.g.userData.marker) f.g.userData.marker.visible = game.sonar > 0 && p.distanceTo(head) < 22;
   }
-  for (let i = respawnQ.length - 1; i >= 0; i--) { respawnQ[i].t -= dt; if (respawnQ[i].t <= 0) { spawnSpecies(respawnQ[i].key, false); respawnQ.splice(i, 1); } }
+  for (let i = respawnQ.length - 1; i >= 0; i--) { respawnQ[i].t -= dt; if (respawnQ[i].t <= 0 && arrive.budget >= 1) { arrive.budget--; spawnSpecies(respawnQ[i].key, false); respawnQ.splice(i, 1); } }
 }
 function updateParticles(dt) {
   for (let i = 0; i < MAXB; i++) {
@@ -2199,10 +2540,10 @@ function setWorld(w) {
 const WATER_DAY = WATER.clone(), WATER_NIGHT = new THREE.Color(0x021a33);
 // the dock's sky for each time of day: a 360° photo (Poly Haven HDRIs, CC0, turned so the sun is out over the sea),
 // the colour along the horizon (fog, far islands), and how high the sun (or moon) stands for the shadows
-const SKIES = {
-  day:     { file: 'day.jpg',     hor: 0xb4cadb, el: 38 },
-  sunrise: { file: 'sunrise.jpg', hor: 0xd9b48c, el: 6 },
-  night:   { file: 'night.jpg',   hor: 0x1c2030, el: 25 },
+const SKIES = { // hor/top: the smooth sky colours near the horizon and higher up (matched to each photo's sky)
+  day:     { file: 'day.jpg',     hor: 0x9cc2e0, top: 0x1c4294, sun: 0xfff0d0, el: 38 },
+  sunrise: { file: 'sunrise.jpg', hor: 0xd99a62, top: 0x14295a, sun: 0xffb46a, el: 6 },
+  night:   { file: 'night.jpg',   hor: 0x10121c, top: 0x05070c, sun: 0x000000, el: 25 },
 };
 const skyCache = {};
 function loadSky(key, cb) { // load a sky photo once, plus a blurred copy for lighting / reflections
@@ -2211,6 +2552,7 @@ function loadSky(key, cb) { // load a sky photo once, plus a blurred copy for li
   const e = skyCache[key] = { wait: [cb] };
   new THREE.TextureLoader().load(`models/sky/${SKIES[key].file}`, tex => {
     tex.colorSpace = THREE.SRGBColorSpace; tex.mapping = THREE.EquirectangularReflectionMapping;
+    tex.generateMipmaps = false; tex.minFilter = THREE.LinearFilter; // no seam line / pinched spots in the sky
     e.tex = tex; e.env = new THREE.PMREMGenerator(renderer).fromEquirectangular(tex).texture;
     for (const f of e.wait) f(e); e.wait = [];
   }, undefined, () => {}); // if a sky can't load, the drawn sky stays
@@ -2227,23 +2569,25 @@ function applyTime() {
   } else {
     const S = SKIES[time];
     SKY_HORIZON.set(S.hor); dockFog.color.copy(SKY_HORIZON);
-    if (A.sky) { A.sky.material.uniforms.top.value.set(night ? 0x03081a : 0x2c7cc2); A.sky.material.uniforms.night.value = night ? 1 : 0; }
+    if (A.sky) { const u = A.sky.material.uniforms; u.top.value.set(S.top); u.night.value = night ? 1 : 0; u.sunCol.value.set(S.sun); }
     for (const c of A.clouds || []) c.material.color.set(night ? 0x2a3342 : 0xffffff);
     hemi.color.set(night ? 0x5a6e98 : dawn ? 0xffd8b0 : 0xdff2ff); hemi.groundColor.set(night ? 0x1a1810 : dawn ? 0x5a4030 : 0x9a8a66);
     hemi.intensity = night ? 0.35 : dawn ? 0.75 : 1.1;
     sun.color.set(night ? 0x9fb4e0 : dawn ? 0xffad66 : 0xfff0d6); sun.intensity = night ? 0.4 : dawn ? 2.2 : 2.8; // moonlight at night, low orange sun at sunrise
     { const az = Math.atan2(SUN_DIR.z, SUN_DIR.x), el = S.el * Math.PI / 180; // sun / moon direction matches the photo
-      sun.position.set(Math.cos(el) * Math.cos(az), Math.sin(el), Math.cos(el) * Math.sin(az)).multiplyScalar(45).add(sun.target.position); }
+      const dir = new THREE.Vector3(Math.cos(el) * Math.cos(az), Math.sin(el), Math.cos(el) * Math.sin(az));
+      sun.position.copy(dir).multiplyScalar(45).add(sun.target.position);
+      if (A.sky) A.sky.material.uniforms.sunDir.value = dir; }
     scene.environment = night ? null : ENV_DOCK; renderer.toneMappingExposure = night ? 1.0 : dawn ? 0.85 : 0.8;
     loadSky(time, sk => {
       if ((SKIES[settings.time] ? settings.time : 'day') !== time || reefRoot.visible || !A.sky) return; // changed again meanwhile
       const u = A.sky.material.uniforms; u.skyTex.value = sk.tex; u.hasTex.value = 1;
       for (const c of A.clouds) c.visible = false; // the photo has its own clouds
-      scene.environment = sk.env; // real sky light and reflections on the boat, lanterns, Sal...
-      if (A.waterMat) { A.waterMat.envMap = sk.tex; A.waterMat.needsUpdate = true; }
+      scene.environment = sk.env; // real sky light on the boat, lanterns, Sal...
     });
   }
-  for (const L of A.lanternLights || []) L.intensity = night ? 6 : 0;
+  // lantern lights only exist at night (switched-off lights still cost speed); Low: every other lantern casts light
+  (A.lanternLights || []).forEach((L, i) => { L.visible = night && (settings.gfx !== 'low' || i % 2 === 0); L.intensity = 6; });
   for (const g of A.lanternGlows || []) g.visible = night;
   for (const m of A.lanternGlass || []) m.emissiveIntensity = night ? 3 : 0;
 }
@@ -2286,6 +2630,57 @@ function textTex(w, h, text, { bg = '#5a3d22', inner = '#7a5532', fg = '#ffe9b8'
   });
 }
 // Sal, the old fisherman who sizes your catch. Built facing +Z, then turned to face the dock.
+// ---- Sal's face: a finely divided ball, sculpted by pushing and pulling the surface (jaw, chin, cheekbones,
+// brow, eye sockets, nose), then painted with a detailed skin texture ----
+function sculptHead() {
+  const g = new THREE.SphereGeometry(1, 72, 54), p = g.attributes.position, v = new THREE.Vector3();
+  const bump = (cx, cy, cz, r, a) => a * Math.exp(-((v.x - cx) ** 2 + (v.y - cy) ** 2 + (v.z - cz) ** 2) / (r * r));
+  for (let i = 0; i < p.count; i++) {
+    v.fromBufferAttribute(p, i);
+    let d = 0;
+    d += bump(0, -0.62, 0.72, 0.32, 0.09);                                         // chin juts forward
+    d += bump(0, 0.33, 0.9, 0.3, 0.06) + bump(0.3, 0.3, 0.86, 0.18, 0.03) + bump(-0.3, 0.3, 0.86, 0.18, 0.03); // brow ridge
+    for (const s of [-1, 1]) {
+      d -= bump(s * 0.37, 0.16, 0.86, 0.17, 0.085);                                // eye sockets
+      d += bump(s * 0.52, -0.05, 0.76, 0.2, 0.055);                                 // cheekbones
+      d -= bump(s * 0.58, -0.42, 0.64, 0.26, 0.06);                                 // hollow under the cheekbones
+      d += bump(s * 0.62, -0.62, 0.5, 0.25, 0.04);                                  // jaw corners
+      d += bump(s * 0.085, -0.2, 0.97, 0.055, 0.05);                                // nostril wings
+      d -= bump(s * 0.25, 0.75, 0.6, 0.3, 0.03);                                    // temples
+    }
+    d += bump(0, 0.14, 0.99, 0.07, 0.07) + bump(0, 0.0, 1.0, 0.08, 0.14) + bump(0, -0.13, 0.99, 0.08, 0.2); // nose: bridge to tip
+    d -= bump(0, -0.25, 0.96, 0.05, 0.03);                                          // under the nose
+    d += bump(0, -0.36, 0.93, 0.09, 0.025);                                         // lips
+    d -= bump(0, -0.47, 0.9, 0.1, 0.02);                                            // groove under the lip
+    v.multiplyScalar(1 + d);
+    v.x *= 0.9 * (v.y < 0 ? 1 - 0.16 * -v.y : 1);                                    // narrower face, jaw tapers to the chin
+    if (v.z < 0) v.z *= 1.06;                                                       // back of the skull
+    p.setXYZ(i, v.x, v.y, v.z);
+  }
+  g.computeVertexNormals(); return g;
+}
+function skinTex() { // the sphere's texture runs around the head; the face is centred at x 25%, y 50%
+  return canvasTex(1024, 512, (x, W, H) => {
+    const fx = W * 0.25, fy = H * 0.5, R = (cx, cy, r, col) => { const g = x.createRadialGradient(cx, cy, 0, cx, cy, r); g.addColorStop(0, col); g.addColorStop(1, 'rgba(0,0,0,0)'); x.fillStyle = g; x.fillRect(cx - r, cy - r, r * 2, r * 2); };
+    x.fillStyle = '#c98b62'; x.fillRect(0, 0, W, H);
+    for (let i = 0; i < 160; i++) R(rand(0, W), rand(0, H), rand(20, 90), `rgba(${rand(150, 210) | 0},${rand(90, 130) | 0},${rand(60, 90) | 0},0.18)`); // uneven, weathered tone
+    R(fx, fy - 70, 120, 'rgba(225,170,130,0.25)');                                   // lighter forehead
+    for (const s of [-1, 1]) {
+      R(fx + s * 62, fy + 22, 48, 'rgba(210,90,80,0.35)');                          // rosy cheeks
+      R(fx + s * 40, fy - 22, 26, 'rgba(90,50,40,0.35)');                           // shadowy eye sockets
+      x.strokeStyle = 'rgba(110,60,45,0.35)'; x.lineWidth = 1.5;                    // crow's feet
+      for (let k = -2; k <= 2; k++) { x.beginPath(); x.moveTo(fx + s * 62, fy - 22); x.lineTo(fx + s * 84, fy - 22 + k * 7); x.stroke(); }
+    }
+    R(fx, fy + 4, 26, 'rgba(220,80,70,0.45)');                                       // sunburnt nose
+    x.strokeStyle = 'rgba(110,60,45,0.4)'; x.lineWidth = 2;                         // forehead wrinkles
+    for (let k = 0; k < 4; k++) { x.beginPath(); x.moveTo(fx - 55, fy - 62 - k * 11); x.quadraticCurveTo(fx, fy - 70 - k * 11, fx + 55, fy - 62 - k * 11); x.stroke(); }
+    x.beginPath(); x.moveTo(fx - 8, fy - 30); x.lineTo(fx - 5, fy - 48); x.moveTo(fx + 8, fy - 30); x.lineTo(fx + 5, fy - 48); x.stroke(); // frown lines
+    for (const s of [-1, 1]) { x.beginPath(); x.moveTo(fx + s * 20, fy + 20); x.quadraticCurveTo(fx + s * 34, fy + 40, fx + s * 28, fy + 62); x.stroke(); } // smile lines
+    R(fx, fy + 52, 18, 'rgba(160,70,70,0.55)');                                      // lips
+    for (let i = 0; i < 900; i++) { x.fillStyle = `rgba(${rand(110, 160) | 0},${rand(60, 90) | 0},${rand(40, 60) | 0},${rand(0.2, 0.5)})`; x.beginPath(); x.arc(rand(0, W), rand(H * 0.2, H * 0.8), rand(0.6, 2.2), 0, 6.28); x.fill(); } // freckles, sun spots
+    for (let i = 0; i < 6000; i++) { x.fillStyle = Math.random() < 0.5 ? 'rgba(0,0,0,0.05)' : 'rgba(255,230,210,0.06)'; x.fillRect(rand(0, W), rand(0, H), 1, 1); } // pores
+  });
+}
 function buildSal() {
   const g = new THREE.Group();
   const S = (c, r = 0.7) => new THREE.MeshStandardMaterial({ color: c, roughness: r });
@@ -2314,16 +2709,35 @@ function buildSal() {
   tag.position.set(0.08, 0.3, 0.162); chest.add(tag);
   add(new THREE.CylinderGeometry(0.055, 0.06, 0.1, 12), skin, [0, 0.62, 0], [0, 0, 0], chest);
   const head = new THREE.Group(); head.position.set(0, 0.7, 0); chest.add(head);
-  add(new THREE.SphereGeometry(0.105, 20, 16), skin, [0, 0.06, 0], [0, 0, 0], head).scale.set(0.92, 1.08, 1);
-  add(new THREE.ConeGeometry(0.018, 0.05, 8), skin, [0, 0.055, 0.108], [Math.PI / 2, 0, 0], head);        // nose
+  add(sculptHead(), new THREE.MeshStandardMaterial({ map: skinTex(), roughness: 0.62 }), [0, 0.06, 0], [0, 0, 0], head).scale.set(0.105 * 0.92, 0.105 * 1.08, 0.105);
   for (const s of [-1, 1]) {
     add(new THREE.SphereGeometry(0.014, 10, 8), white, [s * 0.037, 0.085, 0.088], [0, 0, 0], head);
     add(new THREE.SphereGeometry(0.008, 8, 6), dark, [s * 0.037, 0.085, 0.1], [0, 0, 0], head);
-    add(new THREE.BoxGeometry(0.042, 0.009, 0.012), beard, [s * 0.037, 0.108, 0.094], [0, 0, s * -0.12], head); // bushy eyebrows
+    { const brow = new THREE.CapsuleGeometry(0.006, 0.032, 3, 8), q = brow.attributes.position; // bushy eyebrows: lumpy, a bit uneven
+      for (let i = 0; i < q.count; i++) q.setX(i, q.getX(i) * (1 + 0.35 * Math.sin(q.getY(i) * 400))); brow.computeVertexNormals();
+      add(brow, beard, [s * 0.037, 0.108, 0.094], [0, 0, Math.PI / 2 + s * -0.12], head); }
     add(new THREE.SphereGeometry(0.024, 10, 8), skin, [s * 0.098, 0.06, 0], [0, 0, 0], head).scale.set(0.5, 1, 0.8);
   }
-  add(new THREE.SphereGeometry(0.102, 18, 12, 0, Math.PI * 2, Math.PI * 0.45, Math.PI * 0.55), beard, [0, 0.03, 0.012], [0, 0, 0], head); // white beard
-  add(new THREE.CapsuleGeometry(0.012, 0.05, 4, 8), beard, [0, 0.036, 0.1], [0, 0, Math.PI / 2], head);  // moustache
+  { // white beard and moustache: lumpy, with hair strands in mixed whites and greys flowing downward
+    const hair = canvasTex(256, 256, (x, w, h) => {
+      x.fillStyle = '#cfcac0'; x.fillRect(0, 0, w, h);
+      for (let i = 0; i < 2200; i++) {
+        const v = rand(150, 250) | 0, sx = rand(0, w), sy = rand(-20, h);
+        x.strokeStyle = `rgba(${v},${v - rand(0, 12) | 0},${v - rand(5, 25) | 0},${rand(0.35, 0.9)})`; x.lineWidth = rand(0.6, 1.8);
+        x.beginPath(); x.moveTo(sx, sy); x.quadraticCurveTo(sx + rand(-6, 6), sy + rand(10, 25), sx + rand(-8, 8), sy + rand(25, 50)); x.stroke();
+      }
+    });
+    hair.wrapS = hair.wrapT = THREE.RepeatWrapping; hair.repeat.set(5, 1.5);
+    const hairMat = new THREE.MeshStandardMaterial({ map: hair, bumpMap: hair, bumpScale: 2.5, roughness: 0.95 });
+    const bg = new THREE.SphereGeometry(0.102, 56, 28, 0, Math.PI * 2, Math.PI * 0.45, Math.PI * 0.55), bp = bg.attributes.position, v = new THREE.Vector3();
+    for (let i = 0; i < bp.count; i++) { // clumpy, fuller at the cheeks, a short point at the chin
+      v.fromBufferAttribute(bp, i); const lump = 1 + 0.06 * Math.sin(v.x * 140) * Math.sin(v.y * 120 + v.z * 90) + 0.04 * Math.sin(v.x * 300 + v.y * 260);
+      v.multiplyScalar(lump); if (v.z > 0 && v.y < -0.06) v.y -= 0.025 * Math.max(0, 1 - Math.abs(v.x) / 0.05); bp.setXYZ(i, v.x, v.y, v.z);
+    }
+    bg.computeVertexNormals();
+    add(bg, hairMat, [0, 0.03, 0.012], [0, 0, 0], head);
+    for (const s of [-1, 1]) add(new THREE.CapsuleGeometry(0.011, 0.03, 4, 10), hairMat, [s * 0.02, 0.034, 0.1], [0, s * 0.25, Math.PI / 2 + s * 0.35], head); // moustache, drooping at the ends
+  }
   const beanie = [ // knit beanie, swapped for the real fisherman's hat once that model has loaded
     add(new THREE.SphereGeometry(0.113, 20, 12, 0, Math.PI * 2, 0, Math.PI * 0.5), hat, [0, 0.085, 0], [0, 0, 0], head),
     add(new THREE.TorusGeometry(0.103, 0.022, 8, 24), hat, [0, 0.1, 0], [Math.PI / 2, 0, 0], head)];
@@ -2363,7 +2777,7 @@ function buildDock() {
   const plankTint = () => new THREE.Color().setHSL(0.08, 0.1, rand(0.84, 1));
   // deck boards: real stained pine (Poly Haven, CC0). The image is a tile of boards lying across it;
   // each plank of the dock gets one whole board from it, picked at random, so the grain and knots vary
-  const pineLoad = (f, srgb) => { const t = new THREE.TextureLoader().load(`models/dock/${f}`); t.wrapS = t.wrapT = THREE.RepeatWrapping; if (srgb) t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = renderer.capabilities.getMaxAnisotropy(); return t; };
+  const pineLoad = (f, srgb) => { const t = new THREE.TextureLoader().load(`models/dock/${f}`); t.wrapS = t.wrapT = THREE.RepeatWrapping; if (srgb) t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4; return t; };
   const pineMat = new THREE.MeshStandardMaterial({ map: pineLoad('stained_pine_color.jpg', true), bumpMap: pineLoad('stained_pine_height.jpg'), bumpScale: 3, vertexColors: true, roughness: 0.8 });
   const PINE_SEAMS = [105, 240, 377, 513, 648, 785, 920], PINE_TILE = 1.76; // board edges in the 1024 px image; the tile is about 1.76 m of deck
   const pineBoard = (geo, len) => {
@@ -2398,7 +2812,7 @@ function buildDock() {
   dockAnim.lanternGlass = []; dockAnim.lanternLights = []; dockAnim.lanternGlows = [];
   const LANTERN_SPOTS = [[-1.45, 3], [1.45, -6.1], [-1.45, -13.6], [3.95, -18]];
   for (const [x, z] of LANTERN_SPOTS) {
-    const L = new THREE.PointLight(0xffb060, 0, 8, 1.6); L.position.set(x, DECK_Y + 1.18, z); dockRoot.add(L); dockAnim.lanternLights.push(L);
+    const L = new THREE.PointLight(0xffb060, 6, 8, 1.6); L.visible = false; L.position.set(x, DECK_Y + 1.18, z); dockRoot.add(L); dockAnim.lanternLights.push(L);
     const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: dotTex, color: 0xffc070, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false }));
     glow.position.copy(L.position); glow.scale.setScalar(0.45); glow.visible = false; dockRoot.add(glow); dockAnim.lanternGlows.push(glow);
   }
@@ -2434,6 +2848,26 @@ function buildDock() {
   for (let i = 0; i < 9; i++) { // goods on the shelves at both ends
     const z = i < 5 ? -2.4 - i * 0.18 : -5.6 + (i - 5) * 0.18, y = DECK_Y + (i % 2 ? 1.47 : 1.97);
     plain.push(colored(new THREE.CylinderGeometry(0.05, 0.05, 0.2, 10), [0x2e86de, 0xe74c3c, 0xf1c40f, 0x27ae60][i % 4], M([-3.75, y + 0.1, z])));
+  }
+  // gear on display: three pole spears on hooks along the back wall (above the shelves), with paralyzer tips
+  GEAR.filter(G => G.type === 'pole').slice(1).forEach((G, i) => {
+    const y = DECK_Y + 2.24 + i * 0.09, x = -3.86, z0 = -5.5, z1 = -2.7;
+    for (const z of [-5.0, -3.2]) plain.push(colored(new THREE.BoxGeometry(0.06, 0.02, 0.02), 0x444444, M([x - 0.03, y - 0.018, z]))); // hooks
+    const [m, L] = rodMatrix(V3(x, y, z0), V3(x, y, z1)); plain.push(colored(new THREE.CylinderGeometry(0.011, 0.011, L, 8), G.shaft, m));
+    const [mg, Lg] = rodMatrix(V3(x, y, z0), V3(x, y, z0 + 0.4)); plain.push(colored(new THREE.CylinderGeometry(0.016, 0.016, Lg, 8), G.grip, mg));
+    for (const s of [-1, 0, 1]) { const [mt, Lt] = rodMatrix(V3(x, y, z1), V3(x, y + s * 0.02, z1 + 0.12)); plain.push(colored(new THREE.CylinderGeometry(0.003, 0.003, Lt, 4), 0xc9d0d8, mt)); }
+    plain.push(colored(new THREE.TorusGeometry(0.03, 0.007, 6, 12), 0xc84a2a, M([x, y, z0 - 0.03], [0, Math.PI / 2, 0]))); // band loop
+  });
+  { // a speargun lying on the counter, plus a dive mask and fins
+    const G = GEAR.find(g => g.id === 'gun2'), y = DECK_Y + 1.065, x = -3.2;
+    plain.push(colored(new THREE.BoxGeometry(0.035, 0.035, 0.85), G.body, M([x, y, -4.6])));                     // barrel
+    plain.push(colored(new THREE.BoxGeometry(0.04, 0.045, 0.06), G.accent, M([x, y, -5.05])));                    // muzzle
+    plain.push(colored(new THREE.BoxGeometry(0.03, 0.12, 0.05), G.body, M([x, y - 0.03, -4.32], [0.35, 0, 0]))); // handle (lying tilted)
+    const [ms, Ls] = rodMatrix(V3(x, y + 0.026, -5.15), V3(x, y + 0.026, -4.25)); plain.push(colored(new THREE.CylinderGeometry(0.004, 0.004, Ls, 5), 0xd8dee4, ms)); // spear
+    plain.push(colored(new THREE.TorusGeometry(0.045, 0.01, 6, 14), 0xc84a2a, M([x, y + 0.01, -4.95], [Math.PI / 2, 0, 0]))); // band
+    plain.push(colored(new THREE.BoxGeometry(0.18, 0.05, 0.09), 0x1b1b1d, M([x, y, -3.3]))); // mask frame
+    for (const s of [-1, 1]) plain.push(colored(new THREE.BoxGeometry(0.07, 0.012, 0.06), 0x9fd8ea, M([x + s * 0.045, y + 0.026, -3.3]))); // lenses
+    for (const s of [-1, 1]) plain.push(colored(new THREE.BoxGeometry(0.16, 0.02, 0.5), 0x1f6fd6, M([x + s * 0.06, y - 0.01, -2.75], [0, s * 0.12, 0]))); // fins
   }
   for (const [z, c] of [[-2.35, 0xff6a1a], [-5.65, 0xffffff], [-2.6, 0xffffff], [-5.4, 0xff6a1a]]) { // hanging buoys
     rope(V3(-2.98, DECK_Y + 2.5, z), V3(-2.98, DECK_Y + 2.15, z), 0.008);
@@ -2528,7 +2962,14 @@ function buildDock() {
     g.setAttribute('color', new THREE.BufferAttribute(col, 3)); g.computeVertexNormals();
     const grain = canvasTex(128, 128, (x, w, h) => { x.fillStyle = '#ddd'; x.fillRect(0, 0, w, h); for (let i = 0; i < 3000; i++) { const v = 180 + Math.random() * 75 | 0; x.fillStyle = `rgb(${v},${v},${v})`; x.fillRect(Math.random() * w, Math.random() * h, 1.2, 1.2); } });
     grain.wrapS = grain.wrapT = THREE.RepeatWrapping; grain.repeat.set(40, 20);
-    dockRoot.add(new THREE.Mesh(g, new THREE.MeshStandardMaterial({ map: grain, vertexColors: true, roughness: 1 })));
+    const beachMat = new THREE.MeshStandardMaterial({ map: grain, vertexColors: true, roughness: 1 });
+    dockRoot.add(new THREE.Mesh(g, beachMat));
+    // real beach sand photo ("Coast Sand 02", Poly Haven CC0), about 2 m per repeat; the drawn grain stays until it loads
+    new THREE.TextureLoader().load('models/dock/beach_sand_color.jpg', t => {
+      t.colorSpace = THREE.SRGBColorSpace; t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(35, 17); t.anisotropy = 4;
+      const h = new THREE.TextureLoader().load('models/dock/beach_sand_height.jpg'); h.wrapS = h.wrapT = THREE.RepeatWrapping; h.repeat.set(35, 17);
+      beachMat.map = t; beachMat.bumpMap = h; beachMat.bumpScale = 2; beachMat.color.setRGB(1.45, 1.4, 1.35); beachMat.needsUpdate = true;
+    });
     const leafTex = canvasTex(64, 256, (x, w, h) => {
       x.strokeStyle = '#3d7a2a'; x.lineWidth = 3; x.beginPath(); x.moveTo(w / 2, h); x.lineTo(w / 2, 0); x.stroke();
       for (let y = 6; y < h; y += 6) { const L = (w / 2 - 2) * Math.sin(Math.PI * (y / h) * 0.85 + 0.2); x.strokeStyle = `rgb(${50 + rand(0, 30) | 0},${115 + rand(0, 45) | 0},${40 + rand(0, 20) | 0})`; x.lineWidth = 4; x.beginPath(); x.moveTo(w / 2, y); x.lineTo(w / 2 - L, y - 12); x.moveTo(w / 2, y); x.lineTo(w / 2 + L, y - 12); x.stroke(); }
@@ -2558,8 +2999,8 @@ function buildDock() {
   dockRoot.add(new THREE.Mesh(mergeGeometries(wood), woodMat), new THREE.Mesh(mergeGeometries(deckBoards), pineMat), new THREE.Mesh(mergeGeometries(posts), postMat), new THREE.Mesh(mergeGeometries(plain), plainMat));
 
   // ---- ocean: rolling waves, two drifting ripple layers, deep-to-bright colour, turquoise shallows and white foam ----
-  const waterMat = new THREE.MeshPhongMaterial({ color: 0x0a4560, specular: 0xd8f2ff, shininess: 120, combine: THREE.MixOperation, reflectivity: 0.28 });
-  dockAnim.waterMat = waterMat; // the sky photo is reflected in it (set in applyTime)
+  const waterMat = new THREE.MeshPhongMaterial({ color: 0x0a4560, specular: 0xd8f2ff, shininess: 120 });
+  dockAnim.waterMat = waterMat;
   waterMat.onBeforeCompile = sh => {
     sh.uniforms.uTime = timeU; sh.uniforms.uSky = { value: SKY_HORIZON };
     sh.uniforms.uDeckY = { value: DECK_Y }; sh.uniforms.uPiles = { value: piles };
@@ -2588,12 +3029,13 @@ float beachH(vec2 p) { if (abs(p.x) > 35.0) return -9.0;
   return y - max(0.0, abs(p.x) - 22.0) * 0.12; }`)
       // two layers of small ripples drifting in different directions on top of the big waves (they make the sun sparkle)
       .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
-  { float t = uTime, near = exp(-length(vViewPosition) * 0.03), e = 0.1;
-    vec2 a = vWxz * 0.9 + vec2(t * 0.35, t * 0.12), b = vWxz * 1.7 + vec2(-t * 0.2, t * 0.42);
-    float ha = fbm2(a), hb = fbm2(b);
-    vec2 g = vec2(fbm2(a + vec2(e, 0.0)) - ha, fbm2(a + vec2(0.0, e)) - ha) / e
-           + vec2(fbm2(b + vec2(e, 0.0)) - hb, fbm2(b + vec2(0.0, e)) - hb) / e * 0.7;
-    normal = normalize(normal - (viewMatrix * vec4(g.x * 0.13 * near, 0.0, g.y * 0.13 * near, 0.0)).xyz); }`)
+  { // smooth wave shapes (cheap, and no blocky grid look): one set drifting one way, a second set another way
+    float t = uTime, near = exp(-length(vViewPosition) * 0.03);
+    vec2 q = vWxz * 1.7;
+    vec2 g = vec2(cos(q.x * 2.1 + q.y * 0.6 + t * 2.0) * 0.6 + cos((q.x + q.y) * 3.3 - t * 1.6) * 0.4,
+                  sin(q.y * 2.4 - q.x * 0.5 - t * 1.8) * 0.6 + sin((q.x - q.y) * 2.9 + t * 2.2) * 0.4);
+    g += 0.45 * vec2(cos(q.x * 6.7 - q.y * 2.3 - t * 3.1), sin(q.y * 6.1 + q.x * 1.9 + t * 2.7));
+    normal = normalize(normal + (viewMatrix * vec4(g.x * 0.14 * near, 0.0, g.y * 0.14 * near, 0.0)).xyz); }`)
       .replace('#include <tonemapping_fragment>', `{ float fr = pow(1.0 - clamp(abs(dot(normalize(vViewPosition), normal)), 0.0, 1.0), 5.0);
   float bh = beachH(vWxz);
   // deep water is dark teal, over the sand by the beach it turns bright turquoise
@@ -2601,13 +3043,15 @@ float beachH(vec2 p) { if (abs(p.x) > 35.0) return -9.0;
   gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(0.1, 0.55, 0.58) * dayLight, smoothstep(-1.8, -0.15, bh) * 0.6);
   gl_FragColor.rgb = mix(gl_FragColor.rgb, uSky * 0.85, fr * 0.45);
   // foam: waves washing up the beach, rings around the pilings, and the tops of the biggest waves
-  float n = fbm2(vWxz * 3.2 + vec2(uTime * 0.3, -uTime * 0.22));
   float shore = smoothstep(-0.6, -0.05, bh) * (0.6 + 0.4 * sin(uTime * 1.3 - vWxz.y * 2.2));
   float pile = 0.0;
   if (abs(vWxz.x) < 5.0 && vWxz.y > -22.0 && vWxz.y < 7.5)
     for (int i = 0; i < ${piles.length}; i++) pile = max(pile, 1.0 - smoothstep(0.13, 0.45, length(vWxz - uPiles[i])));
-  float foam = max(max(shore, pile * (0.55 + 0.25 * sin(uTime * 2.0 + vWxz.x * 3.0))), smoothstep(0.1, 0.15, vH) * 0.6) - n * 0.75;
-  gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(0.9, 0.95, 0.98) * dayLight, smoothstep(0.1, 0.45, foam) * 0.85); }
+  float foam = max(max(shore, pile * (0.55 + 0.25 * sin(uTime * 2.0 + vWxz.x * 3.0))), smoothstep(0.1, 0.15, vH) * 0.6);
+  if (foam > 0.1) { // only work out the foam's broken-up look where there IS foam (most of the sea has none)
+    foam -= fbm2(vWxz * 3.2 + vec2(uTime * 0.3, -uTime * 0.22)) * 0.75;
+    gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(0.9, 0.95, 0.98) * dayLight, smoothstep(0.1, 0.45, foam) * 0.85);
+  } }
 #include <tonemapping_fragment>`);
   };
   dockRoot.add(new THREE.Mesh(new THREE.PlaneGeometry(900, 900, 240, 240).rotateX(-Math.PI / 2), waterMat));
@@ -2616,14 +3060,21 @@ float beachH(vec2 p) { if (abs(p.x) > 35.0) return -9.0;
   const sky = new THREE.Mesh(new THREE.SphereGeometry(800, 32, 16), new THREE.ShaderMaterial({
     side: THREE.BackSide, depthWrite: false, fog: false,
     uniforms: { top: { value: new THREE.Color(0x2c7cc2) }, hor: { value: SKY_HORIZON }, sunDir: { value: SUN_DIR }, night: { value: 0 },
-                skyTex: { value: null }, hasTex: { value: 0 } },
+                skyTex: { value: null }, hasTex: { value: 0 }, sunCol: { value: new THREE.Color(1, 0.92, 0.75) } },
     vertexShader: 'varying vec3 vD; void main(){ vD = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
-    fragmentShader: `uniform vec3 top; uniform vec3 hor; uniform vec3 sunDir; uniform float night; uniform sampler2D skyTex; uniform float hasTex; varying vec3 vD;
+    fragmentShader: `uniform vec3 top; uniform vec3 hor; uniform vec3 sunDir; uniform float night; uniform sampler2D skyTex; uniform float hasTex; uniform vec3 sunCol; varying vec3 vD;
 void main(){
-  if (hasTex > 0.5) { // a real 360° sky photo (HDRI); below the horizon the photo's ground fades into the horizon colour
+  if (hasTex > 0.5) {
+    // only the UPPER sky comes from the 360° photo (plain sky, clouds, stars). Lower down, where the photo has
+    // trees, houses and hills, it blends into a smooth sky colour, so there's no landscape around the sea.
     vec3 d = normalize(vD);
     vec2 uv = vec2(atan(d.z, d.x) * 0.15915494 + 0.5, asin(clamp(d.y, -1.0, 1.0)) * 0.31830989 + 0.5);
-    gl_FragColor = vec4(mix(texture2D(skyTex, uv).rgb, hor, smoothstep(0.015, -0.05, d.y)), 1.0);
+    vec3 grad = mix(hor, top, pow(clamp(d.y, 0.0, 1.0), 0.6));
+    float s = max(dot(d, sunDir), 0.0);
+    grad += sunCol * (pow(s, 900.0) * 4.0 + pow(s, 12.0) * 0.35) * (1.0 - night); // the sun near the horizon (sunrise)
+    vec3 c = mix(grad, texture2D(skyTex, uv).rgb, smoothstep(0.4, 0.62, d.y));
+    if (d.y < 0.0) c = hor;
+    gl_FragColor = vec4(c, 1.0);
     #include <colorspace_fragment>
     return;
   }
@@ -2653,8 +3104,8 @@ void main(){
 }
 buildDock();
 camera.far = 1200; camera.updateProjectionMatrix();
-dockRoot.traverse(o => { // shadows on the dock: solid things cast and receive, the sea only receives
-  if (!o.isMesh || o.material.isShaderMaterial || o.material.transparent) return;
+dockRoot.traverse(o => { // shadows on the dock: solid things cast and receive; the sea gets none (too costly over that much water)
+  if (!o.isMesh || o.material.isShaderMaterial || o.material.transparent || o.material === dockAnim.waterMat) return;
   const big = o.geometry.boundingSphere || (o.geometry.computeBoundingSphere(), o.geometry.boundingSphere);
   o.receiveShadow = true; o.castShadow = big.radius < 200;
 });
@@ -2772,6 +3223,8 @@ function openMenu(screen = 'main') { game.mode = 'menu'; walkVel.set(0, 0, 0); g
 // pause menu during a dive (B in VR, Esc / Enter on the computer): the dive freezes, air too
 function pauseDive() { game.paused = true; swimVel.set(0, 0, 0); go('pause'); placeMenu(); menuPanel.mesh.visible = true; }
 function resumeDive() { game.paused = false; menuPanel.mesh.visible = false; }
+// UNSTUCK: lost your spear or tube, or stuck somewhere? Gear back in your hands and straight back to the dock (your fish are kept)
+function unstuck() { resumeDive(); game.state = 'off'; resetSpear(); resetTube(); goDock('start'); }
 // swimming up to the top asks if you want to surface (same "are you sure?" as the menu's SURFACE button)
 function askSurface() { pauseDive(); go('surface'); }
 function keepDiving() {
@@ -2801,7 +3254,7 @@ function settingsTabs(p, active) {
 function drawMenu(p, c) {
   const W = p.W, H = p.H;
   if (ui.screen === 'main') {
-    frame(c, W, H, 'REEF HUNTER', 'Spearfishing VR · Meta Quest 3');
+    frame(c, W, H, 'REEF HUNTER', 'Spearfishing VR · Meta Quest 2 & 3');
     p.btn('play', 312, 160, 400, 84, 'PLAY', { primary: true, on: () => { if (saves.length) go('saves'); else { ui.name = ''; go('newsave'); } } });
     p.btn('settings', 312, 258, 400, 70, 'SETTINGS', { on: () => go('settings') });
     p.btn('mp', 312, 342, 400, 76, 'MULTIPLAYER', { greyed: true, sub: 'coming soon', on: () => p.toast('Multiplayer is coming soon!') });
@@ -2847,44 +3300,47 @@ function drawMenu(p, c) {
     row('Turning', 234); opt('turn', 'turn', [['snap30', 'Snap 30°'], ['snap45', 'Snap 45°'], ['smooth', 'Smooth']], 234);
     row('Move speed', 296); opt('speed', 'speed', [['slow', 'Slow'], ['normal', 'Normal'], ['fast', 'Fast']], 296);
     row('Water', 358); opt('water', 'water', [['clear', 'Clear'], ['normal', 'Normal'], ['murky', 'Murky']], 358, 175, 190, applyWater);
-    row('Graphics', 420); opt('gfx', 'gfx', [['high', 'High'], ['low', 'Low (faster)']], 420, 270, 285, applyGfx);
+    row('Graphics', 420); opt('gfx', 'gfx', [['high', 'High (Quest 3)'], ['low', 'Low (Quest 2)']], 420, 270, 285, applyGfx);
     row('Time of day', 482); opt('time', 'time', [['day', 'Day'], ['sunrise', 'Sunrise'], ['night', 'Night']], 482, 175, 190, applyTime);
     p.btn('back', 40, 556, 220, 62, 'BACK', { on: () => go(game.paused ? 'pause' : 'main') });
   } else if (ui.screen === 'view') {
     frame(c, W, H, 'SETTINGS'); settingsTabs(p, 'view');
     const set = (k, v) => { settings[k] = v; writeSettings(); applyView(); p.redraw(); };
-    const row = (name, y, sub) => { label(c, name, 90, y + 36, { font: 'bold 30px system-ui,sans-serif' }); if (sub) label(c, sub, 90, y + 62, { color: '#9fd8ea', font: '20px system-ui,sans-serif' }); };
+    const row = (name, y, sub) => { label(c, name, 90, y + (sub ? 26 : 34), { font: 'bold 28px system-ui,sans-serif' }); if (sub) label(c, sub, 90, y + 48, { color: '#9fd8ea', font: '18px system-ui,sans-serif' }); };
     const stepper = (key, y, step, min, max, text) => {
-      p.btn(key + '-', 470, y, 90, 58, '-', { on: () => set(key, Math.max(min, +(settings[key] - step).toFixed(2))) });
-      label(c, text(settings[key]), 655, y + 40, { align: 'center' });
-      p.btn(key + '+', 750, y, 90, 58, '+', { on: () => set(key, Math.min(max, +(settings[key] + step).toFixed(2))) });
+      p.btn(key + '-', 470, y, 90, 48, '-', { on: () => set(key, Math.max(min, +(settings[key] - step).toFixed(2))) });
+      label(c, text(settings[key]), 655, y + 35, { align: 'center' });
+      p.btn(key + '+', 750, y, 90, 48, '+', { on: () => set(key, Math.min(max, +(settings[key] + step).toFixed(2))) });
     };
     row('Field of view', 168, 'computer screen only'); stepper('fov', 168, 5, 40, 100, v => `${v}°`);
-    row('Your height', 228, 'raise or lower yourself'); stepper('height', 228, 0.05, -0.6, 0.6, v => `${v > 0 ? '+' : ''}${Math.round(v * 100)} cm`);
-    row('Spear hand', 288, 'left = spear in your left hand');
+    row('Your height', 222, 'raise or lower yourself'); stepper('height', 222, 0.05, -0.6, 0.6, v => `${v > 0 ? '+' : ''}${Math.round(v * 100)} cm`);
+    row('Arm length', 276, 'longer forearms'); stepper('arm', 276, 0.1, 0.8, 1.6, v => `${Math.round(v * 100)}%`);
+    row('Spear hand', 330, 'left = spear in left hand');
     [['right', 'Right hand'], ['left', 'Left hand']].forEach(([v, t], i) =>
-      p.btn('hand' + v, 400 + i * 285, 288, 270, 54, t, { sel: settings.hand === v, font: 'bold 26px system-ui,sans-serif', on: () => set('hand', v) }));
+      p.btn('hand' + v, 400 + i * 285, 330, 270, 48, t, { sel: settings.hand === v, font: 'bold 26px system-ui,sans-serif', on: () => set('hand', v) }));
     // pole spear length: slider (any length) with quick picks underneath
     const len = spearLen(), LMIN = 0.5, LMAX = 1.2;
-    row('Pole spear length', 350, `${(POLE_LEN * len).toFixed(2)} m long`);
-    p.slider('spearSlide', 380, 346, 600, (len - LMIN) / (LMAX - LMIN), t => { settings.spearLen = +(LMIN + t * (LMAX - LMIN)).toFixed(2); writeSettings(); applyView(); p.redraw(); });
+    row('Pole spear length', 384, `${(POLE_LEN * len).toFixed(2)} m long`);
+    p.slider('spearSlide', 380, 380, 600, (len - LMIN) / (LMAX - LMIN), t => { settings.spearLen = +(LMIN + t * (LMAX - LMIN)).toFixed(2); writeSettings(); applyView(); p.redraw(); });
     [['short', 'Short'], ['normal', 'Normal'], ['long', 'Long']].forEach(([v, t], i) =>
-      p.btn('spear' + v, 400 + i * 190, 408, 175, 46, t, { sel: Math.abs(len - SPEAR_LEN[v]) < 0.005, font: 'bold 26px system-ui,sans-serif', on: () => { settings.spearLen = SPEAR_LEN[v]; set('spear', v); } }));
+      p.btn('spear' + v, 400 + i * 190, 436, 175, 42, t, { sel: Math.abs(len - SPEAR_LEN[v]) < 0.005, font: 'bold 24px system-ui,sans-serif', on: () => { settings.spearLen = SPEAR_LEN[v]; set('spear', v); } }));
     // glove colour: round swatches you click
-    row('Gloves', 470, (GLOVES[settings.glove] || GLOVES.grey).n);
+    row('Gloves', 492, (GLOVES[settings.glove] || GLOVES.grey).n);
     Object.entries(GLOVES).forEach(([k, g], i) => {
       const x = 400 + i * 96, sel = settings.glove === k;
-      p.btn('glove' + k, x, 468, 84, 58, '', { sel, on: () => set('glove', k) });
-      c.fillStyle = '#' + new THREE.Color(g.c).getHexString(); c.beginPath(); c.arc(x + 42, 497, 21, 0, 6.28); c.fill();
+      p.btn('glove' + k, x, 490, 84, 52, '', { sel, on: () => set('glove', k) });
+      c.fillStyle = '#' + new THREE.Color(g.c).getHexString(); c.beginPath(); c.arc(x + 42, 516, 19, 0, 6.28); c.fill();
       c.strokeStyle = sel ? '#1a1000' : '#eaf7ff'; c.lineWidth = 3; c.stroke();
     });
     p.btn('back', 40, 556, 220, 62, 'BACK', { on: () => go(game.paused ? 'pause' : 'main') });
+    p.btn('tubeSetup', 560, 556, 424, 62, 'SET TUBE GRIP', { primary: true, font: 'bold 30px system-ui,sans-serif', on: enterTubeSetup });
   } else if (ui.screen === 'pause') {
     frame(c, W, H, 'PAUSED', 'The dive is on hold');
     p.btn('resume', 312, 160, 400, 84, 'RESUME', { primary: true, on: resumeDive });
     p.btn('settings', 312, 262, 400, 70, 'SETTINGS', { on: () => go('settings') });
     p.btn('view', 312, 348, 400, 70, 'VIEW & SPEAR', { on: () => go('view') });
     p.btn('surface', 312, 434, 400, 70, 'SURFACE (end dive)', { danger: true, on: () => go('surface') });
+    p.btn('unstuck', 312, 520, 400, 60, 'UNSTUCK', { sub: 'gear back in your hands, back to the dock', font: 'bold 30px system-ui,sans-serif', on: unstuck });
   } else if (ui.screen === 'surface') {
     frame(c, W, H, 'ARE YOU SURE?', 'Surfacing ends this dive');
     label(c, `Your fish this dive: ${game.lion} lionfish, ${game.fish} other fish (they're kept)`, W / 2, 230, { align: 'center', color: '#9fd8ea', font: '28px system-ui,sans-serif' });
@@ -2921,6 +3377,52 @@ function fishTable(c, list, y0, maxRows, last = 'price') {
   if (list.length > maxRows) label(c, `+ ${list.length - maxRows} more fish`, cols[0], y0 + 42 + maxRows * 42, { color: '#9fd8ea', font: '22px system-ui,sans-serif' });
 }
 let shopTab = 'upgrades';
+// ---- shop icons, drawn on the panel ----
+const hex = n => '#' + new THREE.Color(n).getHexString();
+function card(c, x, y, w, h, glow) { // a rounded card behind each item
+  c.fillStyle = glow ? 'rgba(255,176,32,0.16)' : 'rgba(255,255,255,0.05)'; c.beginPath(); c.roundRect(x, y, w, h, 14); c.fill();
+  c.strokeStyle = glow ? '#ffb020' : 'rgba(159,216,234,0.25)'; c.lineWidth = 2; c.stroke();
+}
+function iconPole(c, x, y, w, G) { // pole spear lying flat: rubber band loop, grip, long shaft, 3-prong paralyzer tip
+  const cy = y, x0 = x + 14, x1 = x + w - 30;
+  c.lineCap = 'round';
+  c.strokeStyle = '#c84a2a'; c.lineWidth = 4; c.beginPath(); c.ellipse(x0 + 6, cy, 10, 7, 0, 0, 6.28); c.stroke(); // band loop
+  c.strokeStyle = hex(G.shaft); c.lineWidth = 7; c.beginPath(); c.moveTo(x0 + 14, cy); c.lineTo(x1, cy); c.stroke();
+  c.strokeStyle = 'rgba(255,255,255,0.35)'; c.lineWidth = 2; c.beginPath(); c.moveTo(x0 + 16, cy - 2); c.lineTo(x1, cy - 2); c.stroke(); // shine
+  c.strokeStyle = hex(G.grip); c.lineWidth = 10; c.beginPath(); c.moveTo(x0 + 18, cy); c.lineTo(x0 + 60, cy); c.stroke();
+  c.strokeStyle = 'rgba(0,0,0,0.35)'; c.lineWidth = 2; for (let gx = x0 + 22; gx < x0 + 60; gx += 6) { c.beginPath(); c.moveTo(gx, cy - 5); c.lineTo(gx + 3, cy + 5); c.stroke(); }
+  c.strokeStyle = '#c9d0d8'; c.lineWidth = 3; // paralyzer: three prongs fanning out
+  for (const s of [-1, 0, 1]) { c.beginPath(); c.moveTo(x1, cy); c.lineTo(x1 + 22, cy + s * 7); c.stroke(); c.beginPath(); c.moveTo(x1 + 22, cy + s * 7); c.lineTo(x1 + 17, cy + s * 7 - 4); c.stroke(); }
+}
+function iconGun(c, x, y, w, G) { // speargun from the side: spear on top, barrel, bands, handle with trigger, butt
+  const top = y - 10, x0 = x + 10, x1 = x + w - 10;
+  c.strokeStyle = '#d8dee4'; c.lineWidth = 3; c.lineCap = 'round'; c.beginPath(); c.moveTo(x0 + 10, top - 5); c.lineTo(x1 + 6, top - 5); c.stroke(); // spear
+  c.beginPath(); c.moveTo(x1 + 6, top - 5); c.lineTo(x1 - 2, top - 10); c.stroke();
+  c.fillStyle = hex(G.body); c.beginPath(); c.roundRect(x0, top, x1 - x0 - 30, 12, 5); c.fill(); // barrel
+  c.fillStyle = 'rgba(255,255,255,0.25)'; c.fillRect(x0 + 6, top + 2, x1 - x0 - 44, 2);
+  c.fillStyle = hex(G.accent); c.beginPath(); c.roundRect(x1 - 40, top - 2, 14, 16, 3); c.fill(); // muzzle
+  c.strokeStyle = '#c84a2a'; c.lineWidth = 4; c.beginPath(); c.moveTo(x1 - 34, top + 2); c.quadraticCurveTo(x1 - 70, top + 16, x1 - 110, top - 3); c.stroke(); // band
+  c.fillStyle = hex(G.body); c.beginPath(); c.moveTo(x0 + 36, top + 10); c.lineTo(x0 + 58, top + 10); c.lineTo(x0 + 50, top + 34); c.lineTo(x0 + 34, top + 34); c.closePath(); c.fill(); // handle
+  c.strokeStyle = hex(G.accent); c.lineWidth = 2.5; c.beginPath(); c.arc(x0 + 62, top + 17, 6, 0.3, 3.0); c.stroke(); // trigger guard
+  c.fillStyle = hex(G.accent); c.beginPath(); c.roundRect(x0 - 8, top - 2, 14, 16, 4); c.fill(); // butt
+}
+function iconUpgrade(c, cx, cy, k) { // round badge with a small drawing for each upgrade
+  c.fillStyle = '#0b3242'; c.beginPath(); c.arc(cx, cy, 38, 0, 6.28); c.fill(); c.strokeStyle = '#ffb020'; c.lineWidth = 3; c.stroke();
+  c.lineCap = 'round';
+  if (k === 'tank') { // scuba tank with valve
+    c.fillStyle = '#f1c40f'; c.beginPath(); c.roundRect(cx - 11, cy - 16, 22, 38, 10); c.fill();
+    c.fillStyle = '#333'; c.fillRect(cx - 4, cy - 26, 8, 10); c.fillRect(cx - 10, cy - 24, 20, 4);
+    c.fillStyle = 'rgba(255,255,255,0.4)'; c.fillRect(cx - 7, cy - 10, 3, 26);
+  } else if (k === 'reel') { // hand pulling a band back fast: band + speed lines
+    c.strokeStyle = '#c84a2a'; c.lineWidth = 5; c.beginPath(); c.moveTo(cx - 22, cy - 14); c.quadraticCurveTo(cx + 18, cy, cx - 22, cy + 14); c.stroke();
+    c.strokeStyle = '#9fd8ea'; c.lineWidth = 3; for (const s of [-1, 0, 1]) { c.beginPath(); c.moveTo(cx + 10, cy + s * 9); c.lineTo(cx + 26, cy + s * 9); c.stroke(); }
+  } else if (k === 'bands') { // two thick rubber bands
+    c.strokeStyle = '#c84a2a'; c.lineWidth = 6; for (const s of [-1, 1]) { c.beginPath(); c.ellipse(cx, cy + s * 9, 22, 7, 0, 0, 6.28); c.stroke(); }
+  } else { // sonar: dot with rings
+    c.fillStyle = '#ff5a4a'; c.beginPath(); c.arc(cx - 12, cy, 6, 0, 6.28); c.fill();
+    c.strokeStyle = '#7ff'; c.lineWidth = 3; for (const r of [12, 20, 28]) { c.beginPath(); c.arc(cx - 12, cy, r, -0.8, 0.8); c.stroke(); }
+  }
+}
 function drawShop(p, c) {
   const W = p.W, H = p.H, bag = cur ? cur.bag : [], sized = bag.filter(m => m.sized), unsized = bag.length - sized.length;
   frame(c, W, H, 'BAIT & GEAR'); coinsBadge(c, W);
@@ -2930,12 +3432,12 @@ function drawShop(p, c) {
     const owned = cur ? cur.gear.owned : ['pole1'], eq = gear().id;
     GEAR.forEach((G, i) => {
       const y = 168 + i * 64, has = owned.includes(G.id), afford = !!cur && cur.coins >= G.cost;
-      label(c, G.name, 40, y + 28, { font: 'bold 27px system-ui,sans-serif', color: G.type === 'gun' ? '#ffcf6a' : '#eaf7ff' });
-      label(c, G.desc, 40, y + 54, { color: '#9fd8ea', font: '20px system-ui,sans-serif' });
-      const sw = G.type === 'gun' ? G.body : G.shaft; c.fillStyle = '#' + new THREE.Color(sw).getHexString(); c.fillRect(470, y + 22, 120, 10); // colour swatch
-      c.fillStyle = '#' + new THREE.Color(G.type === 'gun' ? G.accent : G.grip).getHexString(); c.fillRect(560, y + 18, 30, 18);
-      const lbl = G.id === eq ? 'EQUIPPED' : has ? 'EQUIP' : `${G.cost}`;
-      p.btn('gear' + G.id, 680, y + 6, 180, 52, lbl, { sel: G.id === eq, primary: !has && afford, greyed: !has && !afford, font: 'bold 24px system-ui,sans-serif', on: () => {
+      card(c, 28, y, W - 56, 58, G.id === eq);
+      if (G.type === 'gun') iconGun(c, 40, y + 32, 210, G); else iconPole(c, 40, y + 29, 210, G);
+      label(c, G.name, 280, y + 26, { font: 'bold 25px system-ui,sans-serif', color: G.type === 'gun' ? '#ffcf6a' : '#eaf7ff' });
+      label(c, G.desc, 280, y + 49, { color: '#9fd8ea', font: '18px system-ui,sans-serif' });
+      const lbl = G.id === eq ? 'EQUIPPED' : has ? 'EQUIP' : `${G.cost} coins`;
+      p.btn('gear' + G.id, 690, y + 6, 172, 46, lbl, { sel: G.id === eq, primary: !has && afford, greyed: !has && !afford, font: 'bold 24px system-ui,sans-serif', on: () => {
         if (!cur) return;
         if (G.id === eq) return;
         if (!has) {
@@ -2948,8 +3450,9 @@ function drawShop(p, c) {
   } else if (shopTab === 'upgrades') {
     UPGRADES.forEach((u, i) => {
       const y = 172 + i * 112, L = lvl(u.k), maxed = L >= 3, cost = maxed ? 0 : u.cost[L], afford = !!cur && cur.coins >= cost;
-      label(c, u.name, 40, y + 36); label(c, u.desc(L), 40, y + 72, { color: '#9fd8ea', font: '24px system-ui,sans-serif' });
-      for (let j = 0; j < 3; j++) { c.beginPath(); c.arc(560 + j * 32, y + 46, 11, 0, 6.28); if (j < L) { c.fillStyle = '#ffb020'; c.fill(); } else { c.strokeStyle = '#4e7a8a'; c.lineWidth = 3; c.stroke(); } }
+      card(c, 28, y, W - 56, 100, maxed); iconUpgrade(c, 84, y + 50, u.k);
+      label(c, u.name, 140, y + 40); label(c, u.desc(L), 140, y + 76, { color: '#9fd8ea', font: '24px system-ui,sans-serif' });
+      for (let j = 0; j < 3; j++) { c.beginPath(); c.arc(560 + j * 32, y + 50, 11, 0, 6.28); if (j < L) { c.fillStyle = '#ffb020'; c.fill(); } else { c.strokeStyle = '#4e7a8a'; c.lineWidth = 3; c.stroke(); } }
       p.btn('buy' + u.k, 680, y + 8, 180, 78, maxed ? 'MAX' : `${cost}`, { primary: !maxed && afford, greyed: maxed || !afford, sub: maxed ? '' : 'coins', font: 'bold 34px system-ui,sans-serif', on: () => {
         if (!cur) return;
         if (maxed) return p.toast('Already maxed out!');
@@ -3001,6 +3504,12 @@ function nextFish() {
   for (let i = 0; i <= m.r; i++) tone('sine', 520 + i * 160, 620 + i * 160, 0.12, 0.16, i * 0.09); // rarer = longer jingle
   refreshDockPanels();
 }
+// SKIP: size all the rest at once (handy after a big catch) and show the full list
+function skipSizing() {
+  for (const m of teller.queue) m.sized = true;
+  teller.state = 'idle'; writeSaves(); refreshDockPanels();
+  tone('sine', 520, 980, 0.2, 0.18); sfx.buy();
+}
 function tellerUpdate(dt) {
   teller.react = Math.max(0, teller.react - dt);
   if (teller.state === 'sizing' && (teller.t -= dt) <= 0) nextFish();
@@ -3027,12 +3536,14 @@ function drawTeller(p, c) {
       label(c, v, x, 384, { align: 'center', color: i === 2 ? '#ffd84a' : '#fff', font: 'bold 38px system-ui,sans-serif' });
     });
     say(salLine(m), 470);
-    p.btn('next', 300, 568, 300, 60, teller.idx < n - 1 ? 'NEXT FISH' : 'DONE', { primary: true, font: 'bold 30px system-ui,sans-serif', on: nextFish });
+    p.btn('next', teller.idx < n - 1 ? 150 : 300, 568, 300, 60, teller.idx < n - 1 ? 'NEXT FISH' : 'DONE', { primary: true, font: 'bold 30px system-ui,sans-serif', on: nextFish });
+    if (teller.idx < n - 1) p.btn('skip', 470, 568, 280, 60, `SKIP (size all ${n - teller.idx - 1})`, { font: 'bold 26px system-ui,sans-serif', on: skipSizing });
     return;
   }
   if (unsized.length) {
     say(`You've got ${unsized.length} fish there. Want me to size 'em up?`, 140);
-    p.btn('size', 250, 270, 400, 100, 'SIZE MY FISH', { primary: true, on: startSizing });
+    p.btn('size', 120, 270, 380, 100, 'SIZE MY FISH', { primary: true, sub: 'one at a time', on: startSizing });
+    p.btn('sizeAll', 520, 270, 280, 100, 'SIZE ALL', { sub: 'skip straight to the list', on: () => { teller.queue = cur.bag.filter(m => !m.sized); skipSizing(); } });
   } else if (bag.length) {
     say("All sized up! Sell 'em over at the Bait & Gear shop.", 120);
     fishTable(c, [...bag].sort((a, b) => b.r - a.r || b.cm - a.cm), 238, 7, 'weight');
@@ -3098,7 +3609,8 @@ function drawWrist() {
     c.fillStyle = '#0d2a36'; c.fillRect(26, 96, 460, 30);
     c.fillStyle = f > 0.4 ? '#3ee07a' : f > 0.2 ? '#ffc040' : '#ff4040'; c.fillRect(26, 96, 460 * f, 30);
     c.fillStyle = '#fff'; c.font = 'bold 26px system-ui,sans-serif'; c.fillText(`AIR ${fmtAir(game.air)}`, 36, 120);
-    c.fillStyle = '#e6f6ff'; c.font = '34px system-ui,sans-serif'; c.fillText(`Lionfish ${game.lion}   Fish ${game.fish}`, 26, 180);
+    c.fillStyle = game.tube >= TUBE_CAP ? '#ffb020' : '#e6f6ff'; c.font = '30px system-ui,sans-serif';
+    c.fillText(`Tube ${game.tube}/${TUBE_CAP}   Back ${game.bag}/${BAG_CAP}   Lion ${game.lion}`, 26, 180);
     if (spear.state === 'holding') { c.fillStyle = '#ffb020'; c.font = 'bold 28px system-ui,sans-serif'; c.fillText(`STOW FISH IN TUBE  ${Math.round(stow.progress * 100)}%`, 26, 228); }
     else if (spear.state === 'out') { c.fillStyle = '#ffb020'; c.font = 'bold 26px system-ui,sans-serif'; c.fillText('PULL THE ROPE IN: hold A / grab line', 26, 228); }
     else if (spear.state === 'unloaded') { c.fillStyle = '#ffb020'; c.font = 'bold 26px system-ui,sans-serif'; c.fillText(`RELOAD: hold A / pull bands  ${Math.round(spear.charge * 100)}%`, 26, 228); }
@@ -3128,7 +3640,7 @@ let gullT = 5;
 let elapsed = 0;
 function tick() {
   const dt = Math.min(clock.getDelta(), 0.05); elapsed += dt; timeU.value = elapsed;
-  pollInput(dt);
+  pollInput(dt); updateHandPose(dt);
   const paused = game.mode === 'dive' && game.paused, diving = game.mode === 'dive' && !paused;
   if (diving && game.state === 'playing') locomotion(dt);
   else if (game.mode === 'dock' && !fade.phase) walkDock(dt);
@@ -3144,7 +3656,9 @@ function tick() {
       if (pressed('right', 'trigger')) fire();
       if (pressed('right', 'b') || menuPressed()) pauseDive();
       else if (head.y >= 14.4) askSurface(); // reached the surface
-      if (pressed('left', 'grip') && !leftOnGun()) gripTube(); // (left grip near the gun's rope/bands grabs them instead)
+      // left grip: pick the tube up (VR: you keep holding grip to carry it; computer: grip toggles it)
+      if (pressed('left', 'grip') && !leftOnGun() && (tubeFree.state !== 'hand' || !renderer.xr.isPresenting)) gripTube();
+      updateHolding(dt);
       if (pressed('left', 'b')) recallTube();
       if (pressed('left', 'trigger') && game.sonarCd <= 0) { game.sonar = 4; game.sonarCd = sonarCooldown(); sfx.sonar(); buzz('left', 0.5, 120); }
       game.air -= dt; if (game.air <= 0) { game.air = 0; endDive('air'); }
@@ -3153,7 +3667,7 @@ function tick() {
     }
     if (pressed('left', 'a')) { game.light = !game.light; lamp.visible = game.light; }
     game.sonar -= dt; game.sonarCd = Math.max(0, game.sonarCd - dt); game.stingCd -= dt;
-    updateSpear(dt);
+    if (!spearDrop.on) updateSpear(dt); updateSpearDrop(dt);
     updateTube(dt);
     updateFish(dt, elapsed);
     updateParticles(dt);
@@ -3168,16 +3682,17 @@ function tick() {
       r.material.opacity = 0.05 + 0.03 * Math.sin(elapsed * 0.6 + r.userData.ph);
       if (Math.hypot(r.position.x - head.x, r.position.z - head.z) > 26) r.position.set(head.x + rand(-20, 20), 7.5, head.z + rand(-20, 20));
     }
-    zoneCheck(dt);
+    zoneCheck(dt); cullChunks(dt);
     surfaceTex.offset.set(elapsed * 0.01, elapsed * 0.006);
   } else if (paused) {
     if (!fade.phase) uiUpdate(); // click the pause menu
     if (menuPressed()) resumeDive(); // the menu button toggles the pause menu
     else if (pressed('right', 'b')) { if (ui.screen === 'pause') resumeDive(); else go(ui.screen === 'view' ? 'settings' : 'pause'); }
   } else {
-    updateSpear(dt); // keeps the spear sitting on the gun
+    if (!spearDrop.on) updateSpear(dt); // keeps the spear sitting on the gun
     if (!fade.phase) uiUpdate(); else { uiDot.visible = false; uiRay.visible = false; }
-    if (game.mode === 'dock' && (pressed('right', 'b') || menuPressed())) openMenu('main');
+    if (game.mode === 'tubesetup') tubeSetupUpdate();
+    else if (game.mode === 'dock' && (pressed('right', 'b') || menuPressed())) openMenu('main');
     else if (game.mode === 'menu' && (pressed('right', 'b') || menuPressed()) && cur && ui.screen === 'main') closeMenu();
     tellerUpdate(dt);
     animateDock(dt, elapsed);
@@ -3307,6 +3822,7 @@ async function initVR() {
       }
       if (!s) throw lastErr;
       xrSession = s;
+      renderer.xr.setFramebufferScaleFactor(settings.gfx === 'low' ? 0.8 : 1); // Low (Quest 2): draw a bit fewer pixels for a steady frame rate
       s.addEventListener('end', () => { xrSession = null; vrBtn.textContent = 'ENTER VR'; });
       // some setups don't report the floor height: fall back to standing height instead of failing
       let floorOK = true; try { await s.requestReferenceSpace('local-floor'); } catch (e) { floorOK = false; }
@@ -3358,7 +3874,7 @@ placePlayer(DOCK_SPOTS.start.pos, 0);
 openMenu('main');
 if (SHOWCASE) { menuPanel.mesh.visible = false; game.mode = 'showcase'; $('emu').classList.add('min'); }
 renderer.setAnimationLoop(tick);
-window.reef = { renderer, placeMenu, menuPanel, pauseDive, settings, rocks, nooks, ui, go, game, spear, fishes, tick, input, emu, handR, head, mouseNdc, look, ui, saves: () => saves, cur: () => cur, panels, startDive, endDive, openMenu, render: () => renderer.render(scene, camera), handL, loadSave, createSave, arms, tubeFree, tubeG }; // debug hook
+window.reef = { reefChunks, dropSpear, pickUpSpear, spearDrop, unstuck, relocateFish, renderer, placeMenu, menuPanel, pauseDive, settings, rocks, nooks, ui, go, game, spear, fishes, tick, input, emu, handR, head, mouseNdc, look, ui, saves: () => saves, cur: () => cur, panels, startDive, endDive, openMenu, render: () => renderer.render(scene, camera), handL, loadSave, createSave, arms, tubeFree, tubeG }; // debug hook
 </script>
 </body>
 </html>
